@@ -24,8 +24,17 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if !cfg.Logging && !cfg.CollectMetrics {
 		return ErrUnavailable
 	}
-	url := strings.Replace(cfg.RedisURL(), "valkey://", "redis://", 1)
-	url = strings.Replace(url, "valkeys://", "rediss://", 1)
+	url := cfg.RedisURL()
+	if scheme, rest, ok := strings.Cut(url, "://"); ok {
+		switch scheme {
+		case "valkey":
+			url = "redis://" + rest
+		case "valkeys":
+			url = "rediss://" + rest
+		case "redis+unix", "valkey+unix":
+			url = "unix://" + rest
+		}
+	}
 	options, err := redis.ParseURL(url)
 	if err != nil {
 		return fmt.Errorf("%w: invalid Redis URL", ErrUnavailable)

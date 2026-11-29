@@ -66,3 +66,33 @@ func TestCancelWhileMetricsQueueIsFull(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyLongErrorBody(t *testing.T) {
+	prefix := strings.Repeat("x", 4096-3)
+	body := prefix + "timestamp too old" + strings.Repeat("x", 1<<20) + "InstancesCount <= 0"
+	preview, old, permanent := classifyErrorBody(strings.NewReader(body), "InstancesCount <= 0")
+	if preview != prefix[:200] || !old || !permanent {
+		t.Fatalf("body classification failed, excerpt %q, stale=%v, permanent=%v", preview, old, permanent)
+	}
+}
+
+func TestRedirectDropsAuthorizationAcrossOrigins(t *testing.T) {
+	for _, url := range []string{"https://example.test:8443/other", "https://example.test/other", "http://example.test:8443/other"} {
+		previous, err := http.NewRequest(http.MethodPost, "https://example.test:8443/push", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := http.NewRequest(http.MethodPost, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.SetBasicAuth("test", "password")
+		if err := checkRedirect(next, []*http.Request{previous}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, hasAuth := next.BasicAuth()
+		if hasAuth != (url == "https://example.test:8443/other") {
+			t.Errorf("%s: has authentication %v", url, hasAuth)
+		}
+	}
+}

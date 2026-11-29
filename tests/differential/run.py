@@ -331,6 +331,32 @@ def metric_rows(env):
     return output
 
 
+def positional(binary, redis_binary):
+    """Probe compact serde structs alongside the map encoding used by Python."""
+    wrap = lambda name, payload: [["BEC", name, payload]]
+    record = [
+        ["elapsed", 0.25], {"failure": float("nan"), "detail": "<ok>",
+                          "integral": 1.0, "negative_zero": -0.0, "small": 1e-7, "large": 1e16},
+        {"nonfinite": float("inf")}, ["file.py", "/file.py"], "handle", ["", "INFO", 20],
+        12, "compact serde log", "module", "name", ["process", 5], ["thread", 7], ["time", 15.0],
+    ]
+    with isolated(redis_binary) as env:
+        env.start_redis()
+        env.entries(msgpack.packb(wrap("LogMessage", ["info", [record, "test", "text"], {}])))
+        env.client.set("metric:compact", msgpack.packb(wrap("DynamicMetricMessage", [
+            {}, {"-read": wrap("integer", ["int", 17])}, 124.0,
+        ])))
+        env.start_ingestor(binary, env.config(extra="""
+[metrics.dynamic]
+compact = { read_type = { Poll = { Secondly = 5 } }, key = "metric:compact" }
+"""))
+        until(lambda: env.rows("/loki") and env.acked(), "compact log")
+        until(lambda: env.named("compact-read"), "compact dynamic metric")
+        logs = log_rows(env)
+        assert [row[2] for row in logs] == ["compact serde log"], logs
+        return [logs, [sample for sample in metric_rows(env) if sample[0]["__name__"] == "compact-read"]]
+
+
 def semantic(binary, redis_binary):
     with isolated(redis_binary) as env:
         env.start_redis()
@@ -682,7 +708,7 @@ def timeout(binary, redis_binary):
         return rows
 
 
-DEFAULT_SCENARIOS = (semantic, invalid_codec, pending, failure, response_body, retry, startup, recovery,
+DEFAULT_SCENARIOS = (semantic, positional, invalid_codec, pending, failure, response_body, retry, startup, recovery,
                      shutdown, mimir_retry, backpressure)
 SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls)}
 

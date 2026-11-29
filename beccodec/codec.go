@@ -4,8 +4,11 @@ package beccodec
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -39,7 +42,7 @@ type Metrics struct {
 	Values    []Metric
 }
 
-func decode(data []byte) (object, error) {
+func decode(data []byte) (any, error) {
 	input := bytes.NewReader(data)
 	decoder := msgpack.NewDecoder(input)
 	v, err := decodeValue(decoder, input, 0)
@@ -109,43 +112,64 @@ func decodeValue(d *msgpack.Decoder, input *bytes.Reader, depth int) (any, error
 	}
 }
 
-func envelope(v any) (object, error) {
-	top, ok := v.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("expected BEC envelope")
+// serde accepts the map and compact positional representations of structs.
+func fields(v any, names ...string) object {
+	switch v := v.(type) {
+	case object:
+		return v
+	case []any:
+		if len(v) > len(names) {
+			return nil
+		}
+		result := make(object, len(v))
+		for i, value := range v {
+			result[names[i]] = value
+		}
+		return result
+	default:
+		return nil
 	}
-	codec, ok := top["__bec_codec__"].(map[string]any)
-	if !ok || !validFields(codec, "s", "encoder_name", "type_name") {
-		return nil, fmt.Errorf("invalid BEC codec metadata")
-	}
-	data, ok := codec["data"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("expected BEC payload map")
-	}
-	return data, nil
 }
 
-func validFields(o object, kind string, keys ...string) bool {
+func envelope(v any) (any, error) {
+	top := fields(v, "__bec_codec__")
+	codec := fields(top["__bec_codec__"], "encoder_name", "type_name", "data")
+	if !validFields(codec, textField, "encoder_name", "type_name") {
+		return nil, fmt.Errorf("invalid BEC codec metadata")
+	}
+	return codec["data"], nil
+}
+
+type fieldType uint8
+
+const (
+	textField fieldType = iota
+	numberField
+	unsignedField
+	jsonField
+)
+
+func validFields(o object, kind fieldType, keys ...string) bool {
 	for _, key := range keys {
 		value, exists := o[key]
 		if !exists {
 			return false
 		}
 		switch kind {
-		case "s":
+		case textField:
 			s, ok := value.(string)
 			if !ok || !utf8.ValidString(s) {
 				return false
 			}
-		case "n":
+		case numberField:
 			if _, ok := number(value); !ok {
 				return false
 			}
-		case "json":
+		case jsonField:
 			if !jsonValue(value) {
 				return false
 			}
-		case "u":
+		case unsignedField:
 			if _, ok := unsigned(value); !ok {
 				return false
 			}
@@ -197,28 +221,30 @@ func number(v any) (float64, bool) {
 }
 
 func DecodeLog(data []byte) (Log, error) {
-	payload, err := decode(data)
+	value, err := decode(data)
 	if err != nil {
 		return Log{}, err
 	}
-	message, _ := payload["log_msg"].(object)
-	record, _ := message["record"].(object)
-	elapsed, _ := record["elapsed"].(object)
-	level, _ := record["level"].(object)
-	file, _ := record["file"].(object)
-	process, _ := record["process"].(object)
-	thread, _ := record["thread"].(object)
-	ts, _ := record["time"].(object)
-	if !validFields(payload, "s", "log_type") || !validFields(payload, "json", "metadata") ||
-		!validFields(message, "s", "service_name", "text") ||
-		!validFields(record, "s", "function", "message", "module", "name") ||
-		!validFields(record, "u", "line") || !validFields(record, "json", "extra") || !jsonValue(record["exception"]) ||
-		!validFields(elapsed, "s", "repr") || !validFields(elapsed, "n", "seconds") ||
-		!validFields(level, "s", "icon", "name") || !validFields(level, "u", "no") ||
-		!validFields(file, "s", "name", "path") ||
-		!validFields(process, "s", "name") || !validFields(process, "u", "id") ||
-		!validFields(thread, "s", "name") || !validFields(thread, "u", "id") ||
-		!validFields(ts, "s", "repr") || !validFields(ts, "n", "timestamp") {
+	payload := fields(value, "log_type", "log_msg", "metadata")
+	message := fields(payload["log_msg"], "record", "service_name", "text")
+	record := fields(message["record"], "elapsed", "exception", "extra", "file", "function", "level",
+		"line", "message", "module", "name", "process", "thread", "time")
+	elapsed := fields(record["elapsed"], "repr", "seconds")
+	level := fields(record["level"], "icon", "name", "no")
+	file := fields(record["file"], "name", "path")
+	process := fields(record["process"], "name", "id")
+	thread := fields(record["thread"], "name", "id")
+	ts := fields(record["time"], "repr", "timestamp")
+	if !validFields(payload, textField, "log_type") || !validFields(payload, jsonField, "metadata") ||
+		!validFields(message, textField, "service_name", "text") ||
+		!validFields(record, textField, "function", "message", "module", "name") ||
+		!validFields(record, unsignedField, "line") || !validFields(record, jsonField, "extra") || !jsonValue(record["exception"]) ||
+		!validFields(elapsed, textField, "repr") || !validFields(elapsed, numberField, "seconds") ||
+		!validFields(level, textField, "icon", "name") || !validFields(level, unsignedField, "no") ||
+		!validFields(file, textField, "name", "path") ||
+		!validFields(process, textField, "name") || !validFields(process, unsignedField, "id") ||
+		!validFields(thread, textField, "name") || !validFields(thread, unsignedField, "id") ||
+		!validFields(ts, textField, "repr") || !validFields(ts, numberField, "timestamp") {
 		return Log{}, fmt.Errorf("missing or invalid log fields")
 	}
 	line, _ := unsigned(record["line"])
@@ -228,28 +254,27 @@ func DecodeLog(data []byte) (Log, error) {
 		Service: message["service_name"].(string), Level: level["name"].(string),
 		Message: record["message"].(string), FileName: file["name"].(string), FilePath: file["path"].(string),
 		Function: record["function"].(string), Module: record["module"].(string), Line: line,
-		ProcessID: pid, Timestamp: timestamp, Exception: record["exception"],
+		ProcessID: pid, Timestamp: timestamp, Exception: normalizeJSON(record["exception"]),
 	}, nil
 }
 
 func DecodeStatus(data []byte) (Status, error) {
-	payload, err := decode(data)
+	value, err := decode(data)
 	if err != nil {
 		return Status{}, err
 	}
-	codec, _ := payload["status"].(object)
-	inner, _ := codec["__bec_codec__"].(object)
-	info, validInfo := payload["info"].(object)
-	if !validFields(payload, "s", "name") || !validInfo || !jsonValue(info) || !validMetadata(payload) || !validFields(inner, "s", "encoder_name", "type_name") {
+	payload := fields(value, "info", "metadata", "name", "status")
+	stateValue, err := envelope(payload["status"])
+	if !validFields(payload, textField, "name") || !validMetadata(payload) || err != nil {
 		return Status{}, fmt.Errorf("invalid service status")
 	}
 	var result Status
 	states := [...]string{"RUNNING", "BUSY", "IDLE", "ERROR"}
-	if i, ok := unsigned(inner["data"]); ok && i < uint64(len(states)) {
+	if i, ok := unsigned(stateValue); ok && i < uint64(len(states)) {
 		result.State = states[i]
 	} else {
 		for _, state := range states {
-			if inner["data"] == state || unitVariant(inner["data"], state) {
+			if stateValue == state || unitVariant(stateValue, state) {
 				result.State = state
 			}
 		}
@@ -257,35 +282,42 @@ func DecodeStatus(data []byte) (Status, error) {
 	if result.State == "" {
 		return Status{}, fmt.Errorf("invalid status variant")
 	}
-	service, err := envelope(info)
-	if err != nil || !validFields(service, "s", "hostname", "user") {
+	info := payload["info"]
+	serviceValue, _ := envelope(info)
+	service := fields(serviceValue, "hostname", "timestamp", "user", "versions")
+	if !validFields(service, textField, "hostname", "user") {
+		fallback, ok := info.(object)
+		if !ok || !jsonValue(fallback) {
+			return Status{}, fmt.Errorf("invalid service info")
+		}
 		return result, nil
 	}
-	if service["timestamp"] != nil && !validFields(service, "n", "timestamp") {
+	if service["timestamp"] != nil && !validFields(service, numberField, "timestamp") {
 		return result, nil
 	}
 	result.ServiceInfo = true
 	if service["versions"] == nil {
 		return result, nil
 	}
-	versions, _ := service["versions"].(object)
-	fields := []string{"bec_lib", "bec_ipython_client", "bec_server", "bec_widgets", "ophyd_devices"}
-	if !validFields(versions, "s", fields...) {
+	names := []string{"bec_ipython_client", "bec_lib", "bec_server", "bec_widgets", "ophyd_devices"}
+	versions := fields(service["versions"], names...)
+	if !validFields(versions, textField, names...) {
 		result.ServiceInfo = false
 		return result, nil
 	}
-	result.Versions = make(map[string]string, len(fields))
-	for _, field := range fields {
+	result.Versions = make(map[string]string, len(names))
+	for _, field := range names {
 		result.Versions[field] = versions[field].(string)
 	}
 	return result, nil
 }
 
 func DecodeMetrics(data []byte) (Metrics, error) {
-	payload, err := decode(data)
+	value, err := decode(data)
 	if err != nil {
 		return Metrics{}, err
 	}
+	payload := fields(value, "metadata", "metrics", "timestamp")
 	values, ok := payload["metrics"].(object)
 	if !ok || !validMetadata(payload) {
 		return Metrics{}, fmt.Errorf("invalid metrics map")
@@ -299,18 +331,22 @@ func DecodeMetrics(data []byte) (Metrics, error) {
 		result.Timestamp = &ts
 	}
 	for key, value := range values {
-		inner, err := envelope(value)
+		innerValue, err := envelope(value)
 		if err != nil {
 			return Metrics{}, err
 		}
-		if typ, exists := inner["type_name"]; exists {
-			if _, ok := typ.(string); !ok {
+		inner := fields(innerValue, "type_name", "value", "possible_values")
+		if _, exists := inner["type_name"]; exists {
+			if !validFields(inner, textField, "type_name") {
 				return Metrics{}, fmt.Errorf("invalid metric type name")
 			}
 		}
 		metric := Metric{Suffix: key}
 		switch v := inner["value"].(type) {
 		case string:
+			if !utf8.ValidString(v) {
+				return Metrics{}, fmt.Errorf("invalid metric string")
+			}
 			metric.Text = &v
 			if raw := inner["possible_values"]; raw != nil {
 				items, ok := raw.([]any)
@@ -320,7 +356,7 @@ func DecodeMetrics(data []byte) (Metrics, error) {
 				metric.Possible = make([]string, 0, len(items))
 				for _, item := range items {
 					s, ok := item.(string)
-					if !ok {
+					if !ok || !utf8.ValidString(s) {
 						return Metrics{}, fmt.Errorf("invalid possible value")
 					}
 					metric.Possible = append(metric.Possible, s)
@@ -362,9 +398,43 @@ func jsonValue(value any) bool {
 		}
 		return true
 	default:
-		n, ok := number(v)
-		return ok && !math.IsInf(n, 0) && !math.IsNaN(n)
+		_, ok := number(v)
+		return ok
 	}
+}
+
+// serde_json stores non-finite floating point values as null and promotes
+// MessagePack float32 values to float64.
+func normalizeJSON(value any) any {
+	switch v := value.(type) {
+	case float32:
+		return normalizeJSON(float64(v))
+	case float64:
+		if math.IsInf(v, 0) || math.IsNaN(v) {
+			return nil
+		}
+		// Match serde_json's fixed-point window and preserve the float marker.
+		scientific := strconv.FormatFloat(v, 'e', -1, 64)
+		mantissa, exponent, _ := strings.Cut(scientific, "e")
+		power, _ := strconv.Atoi(exponent)
+		if power < -5 || power > 15 {
+			return json.Number(mantissa + "e" + exponent[:1] + strconv.Itoa(max(power, -power)))
+		}
+		fixed := strconv.FormatFloat(v, 'f', -1, 64)
+		if !strings.Contains(fixed, ".") {
+			fixed += ".0"
+		}
+		return json.Number(fixed)
+	case object:
+		for key, item := range v {
+			v[key] = normalizeJSON(item)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = normalizeJSON(item)
+		}
+	}
+	return value
 }
 
 func validMetadata(payload object) bool {

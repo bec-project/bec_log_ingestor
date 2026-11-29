@@ -59,18 +59,44 @@ func (d destination) post(ctx context.Context, client *http.Client, payload []by
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		return accepted, nil
 	}
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	text := string(body)
-	if strings.Contains(text, "timestamp too old") {
-		return retimestamp, nil
-	}
 	permanent := "unmarshalerDecoder: Value is string"
 	if d.metrics {
 		permanent = "InstancesCount <= 0"
 	}
-	err = fmt.Errorf("downstream HTTP %d: %.200s", res.StatusCode, text)
-	if res.StatusCode == 429 || (res.StatusCode >= 500 && res.StatusCode < 600 && !strings.Contains(text, permanent)) {
+	text, oldTimestamp, permanentError := classifyErrorBody(res.Body, permanent)
+	if oldTimestamp {
+		return retimestamp, nil
+	}
+	err = fmt.Errorf("downstream HTTP %d: %s", res.StatusCode, text)
+	if res.StatusCode == 429 || (res.StatusCode >= 500 && res.StatusCode < 600 && !permanentError) {
 		return retry, err
 	}
 	return rejected, err
+}
+
+// Check the entire error response for the reference's retry markers while
+// retaining only a short diagnostic excerpt. Keep enough bytes between reads
+// to detect a marker that crosses a chunk boundary.
+func classifyErrorBody(body io.Reader, permanent string) (string, bool, bool) {
+	const old = "timestamp too old"
+	var window [4096]byte
+	var excerpt [200]byte
+	keep := max(len(old), len(permanent)) - 1
+	var retained, excerptLen int
+	var oldTimestamp, permanentError bool
+	for {
+		n, err := body.Read(window[retained:])
+		excerptLen += copy(excerpt[excerptLen:], window[retained:retained+n])
+		end := retained + n
+		oldTimestamp = oldTimestamp || bytes.Contains(window[:end], []byte(old))
+		permanentError = permanentError || bytes.Contains(window[:end], []byte(permanent))
+		if err == io.EOF {
+			return string(excerpt[:excerptLen]), oldTimestamp, permanentError
+		}
+		if err != nil {
+			return "[Unable to decode response text!]", false, false
+		}
+		retained = min(keep, end)
+		copy(window[:retained], window[end-retained:end])
+	}
 }
