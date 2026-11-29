@@ -3,6 +3,7 @@ package beccodec
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"unicode/utf8"
@@ -101,6 +102,9 @@ func decodeValue(d *msgpack.Decoder, input *bytes.Reader, depth int) (any, error
 		}
 		return result, nil
 	default:
+		if err := checkScalarLength(input, code); err != nil {
+			return nil, err
+		}
 		return d.DecodeInterface()
 	}
 }
@@ -378,4 +382,36 @@ func unitVariant(value any, state string) bool {
 	}
 	payload, exists := m[state]
 	return exists && payload == nil
+}
+
+// Verify that byte strings and extension payloads fit before allowing the
+// MessagePack decoder to allocate according to the prefix.
+func checkScalarLength(input *bytes.Reader, code byte) error {
+	var width, extra int
+	switch code {
+	case msgpcode.Bin8, msgpcode.Str8, msgpcode.Ext8:
+		width = 1
+	case msgpcode.Bin16, msgpcode.Str16, msgpcode.Ext16:
+		width = 2
+	case msgpcode.Bin32, msgpcode.Str32, msgpcode.Ext32:
+		width = 4
+	default:
+		return nil
+	}
+	if code == msgpcode.Ext8 || code == msgpcode.Ext16 || code == msgpcode.Ext32 {
+		extra = 1
+	}
+	var header [4]byte
+	remaining := input.Len() - 1 - width - extra
+	offset := input.Size() - int64(input.Len()) + 1
+	if remaining < 0 {
+		return fmt.Errorf("truncated MessagePack scalar header")
+	}
+	if _, err := input.ReadAt(header[4-width:], offset); err != nil {
+		return err
+	}
+	if uint64(binary.BigEndian.Uint32(header[:])) > uint64(remaining) {
+		return fmt.Errorf("truncated MessagePack scalar payload")
+	}
+	return nil
 }
