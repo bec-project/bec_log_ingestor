@@ -1,6 +1,6 @@
 module github.com/bec-project/bec_log_ingestor
 
-go 1.24.4
+go 1.26.11
 
 require (
 	github.com/golang/snappy v1.0.0

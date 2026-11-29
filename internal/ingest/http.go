@@ -31,7 +31,7 @@ func checkRedirect(next *http.Request, via []*http.Request) error {
 		return fmt.Errorf("too many downstream redirects")
 	}
 	previous := via[len(via)-1]
-	if next.URL.Scheme != previous.URL.Scheme || !strings.EqualFold(next.URL.Host, previous.URL.Host) {
+	if previous.Header.Get("Authorization") == "" || next.URL.Scheme != previous.URL.Scheme || !strings.EqualFold(next.URL.Host, previous.URL.Host) {
 		next.Header.Del("Authorization")
 	}
 	return nil

@@ -39,6 +39,8 @@ auth = { username = "", password = "" }
 		{"missing config", []string{"-c", filepath.Join(root, "missing.toml")}, 1},
 		{"invalid config", []string{"-c", invalid}, 101},
 		{"disabled services", []string{"--config", disabled}, 69},
+		{"attached short option", []string{"-c" + disabled}, 69},
+		{"duplicate config", []string{"-c", disabled, "--config", disabled}, 2},
 		{"missing metrics file", []string{"-c", disabled, "--metrics_config", filepath.Join(root, "missing.toml")}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

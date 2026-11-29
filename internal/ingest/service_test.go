@@ -86,6 +86,7 @@ func TestRedirectDropsAuthorizationAcrossOrigins(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		previous.SetBasicAuth("test", "password")
 		next.SetBasicAuth("test", "password")
 		if err := checkRedirect(next, []*http.Request{previous}); err != nil {
 			t.Fatal(err)
@@ -94,5 +95,23 @@ func TestRedirectDropsAuthorizationAcrossOrigins(t *testing.T) {
 		if hasAuth != (url == "https://example.test:8443/other") {
 			t.Errorf("%s: has authentication %v", url, hasAuth)
 		}
+	}
+}
+
+func TestRedirectDoesNotRestoreAuthorization(t *testing.T) {
+	first, _ := http.NewRequest(http.MethodPost, "https://example.test:8443/push", nil)
+	second, _ := http.NewRequest(http.MethodPost, "https://example.test:443/relay", nil)
+	third, _ := http.NewRequest(http.MethodPost, "https://example.test:443/push", nil)
+	for _, req := range []*http.Request{first, second, third} {
+		req.SetBasicAuth("test", "password")
+	}
+	if err := checkRedirect(second, []*http.Request{first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRedirect(third, []*http.Request{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if third.Header.Get("Authorization") != "" {
+		t.Fatal("authorization was restored after the origin changed")
 	}
 }
