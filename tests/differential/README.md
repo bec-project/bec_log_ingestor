@@ -49,3 +49,31 @@ before replacing their varying values. The log recovery case checks full
 ordering. The semantic case normalizes stream batching and label order.
 It compares unique repeated polling rows over the sampling window and
 independently tests poll cadence and exact Pub/Sub event counts.
+
+## Comparative process benchmarks
+
+The benchmark runner uses Linux procfs and the same loopback infrastructure.
+It offers mixed BEC logs and dynamic metrics to both executables. Samples
+include wall-clock latency percentiles, CPU as a percentage of one logical
+core, startup time to the first downstream request, resident and peak
+resident memory, delivery counts, and time to clear the backlog. Payload
+latency includes Redis submission and captures arrival at the mock server.
+CPU and memory describe the ingestor process only.
+
+```sh
+python -B tests/differential/benchmark.py \
+    --rust target/release/bec_log_ingestor \
+    --candidate /path/to/bec_log_ingestor \
+    --repeat 3 --duration 15 --output /tmp/bec-benchmarks.json
+```
+
+The runner alternates binary order on successive repetitions and records
+the binary hashes and sizes. It offers 500, 4,000, and 12,000 logs per second
+in the normal, peak, and overload cases. Backpressure adds 100 ms to each
+Loki response while offering 2,500 logs per second. The recovery case
+restarts Redis and measures the interval from readiness to the first
+forwarded log and restored Pub/Sub subscription. Select one or more
+scenarios with `--scenario`. Use `--scenario normal --duration 300` for a
+five-minute sample; compare median RSS by time quartile for memory trends.
+Use results from load tests on a representative host to determine a
+production capacity limit.

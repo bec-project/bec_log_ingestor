@@ -64,9 +64,11 @@ class Request:
 class HTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, policy):
+    def __init__(self, policy, retain_requests):
         super().__init__(("127.0.0.1", 0), Handler)
         self.policy = policy
+        self.retain_requests = retain_requests
+        self.ordinals = {}
         self.requests = []
         self.errors = []
         self.lock = threading.Lock()
@@ -91,8 +93,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError(f"unexpected endpoint {self.path!r}")
             request = Request(self.path, dict(self.headers.items()), rows, now_ms())
             with self.server.lock:
-                self.server.requests.append(request)
-                ordinal = sum(r.path == request.path for r in self.server.requests)
+                if self.server.retain_requests:
+                    self.server.requests.append(request)
+                ordinal = self.server.ordinals.get(request.path, 0) + 1
+                self.server.ordinals[request.path] = ordinal
             code, reply, delay = self.server.policy(request, ordinal)
             if delay:
                 time.sleep(delay)
@@ -219,12 +223,12 @@ publish_interval = {{ Millis = 25 }}
 
 
 @contextlib.contextmanager
-def isolated(redis_binary, policy=succeed):
+def isolated(redis_binary, policy=succeed, *, retain_requests=True):
     with tempfile.TemporaryDirectory(prefix="bec-differential-") as directory:
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             redis_port = port.getsockname()[1]
-        with HTTPServer(policy) as server:
+        with HTTPServer(policy, retain_requests) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             env = Environment(directory, server, redis_port, redis_binary)
