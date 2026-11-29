@@ -538,6 +538,34 @@ fn dynamic_polling_metric<'a>(
     })
 }
 
+fn forward_pubsub_metric(
+    config: &DynamicMetric,
+    payload: &[u8],
+    labels: &MetricLabels,
+    name: &str,
+    tx: &UnboundedSender<TimeSeries>,
+) -> bool {
+    let (output, extra_labels) = match process_dynamic_message(config, payload) {
+        Ok(result) => result,
+        Err(MetricError::Fatal(message)) => {
+            println!("FATAL: {message}");
+            return false;
+        }
+        Err(MetricError::Retryable(message)) => {
+            println!("WARNING: {message}");
+            return true;
+        }
+    };
+    let mut labels = labels.clone();
+    if let Some(extra_labels) = extra_labels {
+        labels.extend(extra_labels);
+    }
+    output
+        .to_timeseries(labels, name)
+        .into_iter()
+        .all(|series| tx.send(series).is_ok())
+}
+
 /// Create a future for a given dynamic metric configuration.
 pub(crate) async fn dynamic_metric_future(
     labels: HashMap<String, String>,
@@ -567,6 +595,12 @@ pub(crate) async fn dynamic_metric_future(
                         continue;
                     }
                 };
+                let snapshot: redis::RedisResult<Option<Vec<u8>>> =
+                    match client.get_multiplexed_async_connection().await {
+                        Ok(mut connection) => connection.get(&config.key).await,
+                        Err(error) => Err(error),
+                    };
+
                 let mut pubsub = match client.get_async_pubsub().await {
                     Ok(pubsub) => pubsub,
                     Err(error) => {
@@ -586,6 +620,18 @@ pub(crate) async fn dynamic_metric_future(
                     continue;
                 }
 
+                match snapshot {
+                    Ok(Some(payload)) if !payload.is_empty() => {
+                        if !forward_pubsub_metric(&config, &payload, &labels, &name, &tx) {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        println!("WARNING: Could not read stored pubsub metric {name}: {error}");
+                    }
+                    _ => {}
+                }
+
                 let mut messages = pubsub.on_message();
                 while let Some(msg) = messages.next().await {
                     if STOP_METRICS.load(Ordering::Relaxed) {
@@ -600,27 +646,8 @@ pub(crate) async fn dynamic_metric_future(
                             continue;
                         }
                     };
-                    let (output, opt_extra_labels) =
-                        match process_dynamic_message(&config, &payload) {
-                            Err(MetricError::Fatal(error_msg)) => {
-                                println!("FATAL: {error_msg}");
-                                return;
-                            }
-                            Err(MetricError::Retryable(error_msg)) => {
-                                println!("WARNING: {error_msg}");
-                                continue;
-                            }
-                            Ok(res) => res,
-                        };
-                    let mut owned_labels = labels.clone();
-                    if let Some(extra_labels) = opt_extra_labels {
-                        owned_labels.extend(extra_labels);
-                    }
-                    for ts in output.to_timeseries(owned_labels, &name) {
-                        if tx.send(ts).is_err() {
-                            println!("TASK-FATAL: error transmitting metric to publisher channel");
-                            return;
-                        }
+                    if !forward_pubsub_metric(&config, &payload, &labels, &name, &tx) {
+                        return;
                     }
                 }
 

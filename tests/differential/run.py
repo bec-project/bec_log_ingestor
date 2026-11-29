@@ -712,6 +712,37 @@ burst = { read_type = "PubSub", key = "metric:burst" }
         return [rows[0][0], rows[-1][0], len(rows)]
 
 
+def pubsub_snapshot(binary, redis_binary):
+    with isolated(redis_binary) as env:
+        env.start_redis()
+        env.client.set("metric:repo", dynamic({"_dirty": True, "_state": {
+            "value": "dirty", "possible_values": ["clean", "dirty"],
+        }}))
+        env.client.set("metric:malformed", b"\xc1")
+        env.start_ingestor(binary, env.config(logging=False, extra="""
+[metrics.dynamic]
+repo = { read_type = "PubSub", key = "metric:repo" }
+account = { read_type = "PubSub", key = "metric:account" }
+malformed = { read_type = "PubSub", key = "metric:malformed" }
+"""))
+        until(lambda: len(env.named("repo_state")) == 2 and env.named("repo_dirty"),
+              "stored Pub/Sub snapshot")
+        for channel in ("metric:repo", "metric:account", "metric:malformed"):
+            until(lambda: env.client.pubsub_numsub(channel)[0][1] == 1, "live subscription")
+        env.client.publish("metric:repo", dynamic({"_dirty": False}, timestamp=1700000001))
+        env.client.publish("metric:account", dynamic({"_current": 12345}))
+        env.client.publish("metric:malformed", dynamic({"_recovered": True}))
+        names = {"repo_state", "repo_dirty", "account_current", "malformed_recovered"}
+        until(lambda: len(env.named("repo_dirty")) == 2 and env.named("account_current")
+              and env.named("malformed_recovered"), "live samples after snapshot")
+        rows = [row for row, _ in env.rows("/mimir") if row[0]["__name__"] in names]
+        dirty = [row[1:] for row in rows if row[0]["__name__"] == "repo_dirty"]
+        assert dirty == [(1.0, 1700000000125), (0.0, 1700000001000)], dirty
+        assert all(row[0]["__submetric_name__"] == "repo_state"
+                   for row in rows if row[0]["__name__"] == "repo_state"), rows
+        return sorted(rows, key=canonical)
+
+
 def tls(binary, redis_binary):
     with isolated(redis_binary, tls=True) as env:
         env.start_redis()
@@ -747,7 +778,7 @@ def timeout(binary, redis_binary):
 
 DEFAULT_SCENARIOS = (semantic, positional, invalid_codec, pending, failure, response_body, retry, startup, startup_logs, watchdog, recovery,
                      shutdown, mimir_retry, backpressure)
-SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls)}
+SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls, pubsub_snapshot)}
 
 
 def canonical(value):
@@ -757,10 +788,10 @@ def canonical(value):
 def main():
     global SNAPPY
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rust", type=pathlib.Path, required=True,
+    parser.add_argument("--rust", type=pathlib.Path,
                         help=f"binary built from Rust reference {REFERENCE}")
     parser.add_argument("--candidate", type=pathlib.Path,
-                        help="Go executable, or omit to validate the oracle")
+                        help="Go executable, alone or for comparison against Rust")
     parser.add_argument("--redis-server", default="redis-server")
     parser.add_argument("--scenario", action="append", choices=SCENARIOS)
     args = parser.parse_args()
@@ -768,21 +799,23 @@ def main():
     redis_binary = shutil.which(args.redis_server)
     if redis_binary is None:
         parser.error(f"Redis executable not found: {args.redis_server}")
-    binaries = [args.rust.resolve()]
-    if args.candidate:
-        binaries.append(args.candidate.resolve())
-    for binary in binaries:
+    binaries = [(label, path.resolve()) for label, path in
+                (("Rust", args.rust), ("Candidate", args.candidate)) if path is not None]
+    if not binaries:
+        parser.error("provide --rust, --candidate, or both")
+    for _, binary in binaries:
         if not os.access(binary, os.X_OK):
             parser.error(f"executable not found: {binary}")
     different = []
     for name in args.scenario or [fn.__name__ for fn in DEFAULT_SCENARIOS]:
         case = SCENARIOS[name]
-        print(f"{name}: Rust reference", flush=True)
-        expected = case(binaries[0], redis_binary)
-        if len(binaries) == 1:
+        results = []
+        for label, binary in binaries:
+            print(f"{name}: {label}", flush=True)
+            results.append(case(binary, redis_binary))
+        if len(results) == 1:
             continue
-        print(f"{name}: candidate", flush=True)
-        observed = case(binaries[1], redis_binary)
+        expected, observed = results
         a, b = (json.dumps(value, indent=2, sort_keys=True).splitlines()
                 for value in (expected, observed))
         if a != b:

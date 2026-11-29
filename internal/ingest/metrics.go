@@ -156,8 +156,17 @@ func multiplex(points []series, base map[string]string, ts int64, name, current 
 
 func subscribeMetric(ctx context.Context, client *redis.Client, key string, labels map[string]string, name string, queue chan<- series) {
 	for ctx.Err() == nil {
+		snapshot, err := client.Get(ctx, key).Bytes()
+		if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() == nil {
+			warn("Could not read stored Pub/Sub metric %q: %v", name, err)
+		}
 		sub := client.Subscribe(ctx, key)
 		stop := context.AfterFunc(ctx, func() { _ = sub.Close() })
+		if len(snapshot) > 0 && !enqueue(ctx, queue, dynamicSeries(snapshot, labels, name)) {
+			stop()
+			_ = sub.Close()
+			return
+		}
 		for ctx.Err() == nil {
 			msg, err := sub.ReceiveMessage(ctx)
 			if err != nil {

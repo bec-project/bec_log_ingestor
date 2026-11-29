@@ -32,6 +32,8 @@ dynamic_pubsub_metric = { read_type = "PubSub", key = "/user/dynamicmetrics/2" }
 
 Dynamic metrics use the BEC `DynamicMetricMessage` wire format. The ingestor combines the configured metric name and each message key. Python's `DynamicMetricMessage.from_dict` prefixes each key with a hyphen by default.
 
+For dynamic metrics configured as `PubSub`, the ingestor reads the current value with Redis `GET` before subscribing. It repeats the lookup when reconnecting. The snapshot retains the publisher's timestamp. Redis Pub/Sub has no replay, so an update published between the lookup and subscription can still be missed.
+
 ## Testing
 
 ```sh
