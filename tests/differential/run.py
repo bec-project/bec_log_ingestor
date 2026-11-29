@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""Run behavioural scenarios with an isolated Redis and HTTP capture per process."""
+
+import argparse
+import contextlib
+import dataclasses
+import difflib
+import http.server
+import json
+import math
+import os
+import pathlib
+import signal
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+import redis
+
+from fixtures import dynamic, log, status
+from wire import Snappy, remote_write
+
+
+REFERENCE = "9287bf8c58dc4393e672c87f32eee8b2cd17e2b6"
+SYSTEM_METRICS = {"cpu_usage_pc", "ram_used_bytes", "ram_avail_bytes"}
+SERVICE_NAMES = ("ScanBundler", "DeviceServer", "ScanServer", "SciHub", "FileWriterManager")
+SYNTHETIC = "Error in ingestor processing log messages from Redis! Check log ingestor output for details."
+PASSWORD = "test-redis-pass"
+SNAPPY = None
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def until(condition, description, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {description}")
+
+
+def redis_ping(client):
+    try:
+        return client.ping()
+    except redis.exceptions.ConnectionError:
+        return False
+
+
+@dataclasses.dataclass
+class Request:
+    path: str
+    headers: dict
+    rows: list
+    received: int
+
+
+class HTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, policy):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.policy = policy
+        self.requests = []
+        self.errors = []
+        self.lock = threading.Lock()
+
+    def capture(self):
+        with self.lock:
+            if self.errors:
+                raise AssertionError(self.errors)
+            return self.requests[:]
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        try:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/loki":
+                streams = json.loads(body)["streams"]
+                rows = [(stream["stream"], *row) for stream in streams for row in stream["values"]]
+            elif self.path == "/mimir":
+                rows = list(remote_write(SNAPPY.decode(body)))
+            else:
+                raise ValueError(f"unexpected endpoint {self.path!r}")
+            request = Request(self.path, dict(self.headers.items()), rows, now_ms())
+            with self.server.lock:
+                self.server.requests.append(request)
+                ordinal = sum(r.path == request.path for r in self.server.requests)
+            code, reply, delay = self.server.policy(request, ordinal)
+            if delay:
+                time.sleep(delay)
+            self.send_response(code)
+            self.end_headers()
+            if reply:
+                self.wfile.write(reply.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as error:
+            with self.server.lock:
+                self.server.errors.append(repr(error))
+            self.send_error(400)
+
+    def log_message(self, *_):
+        pass
+
+
+def succeed(_request, _ordinal):
+    return 204, "", 0
+
+
+class Environment:
+    def __init__(self, directory, server, redis_port, redis_binary):
+        self.directory = pathlib.Path(directory)
+        self.http = server
+        self.redis_port = redis_port
+        self.redis_binary = redis_binary
+        self.client = redis.Redis(
+            host="127.0.0.1", port=redis_port, password=PASSWORD,
+            socket_timeout=1, socket_connect_timeout=1,
+        )
+        self.redis_process = None
+        self.ingestor = None
+
+    def start_redis(self):
+        with (self.directory / "redis.log").open("ab") as output:
+            self.redis_process = subprocess.Popen(
+                [self.redis_binary, "--bind", "127.0.0.1", "--port", str(self.redis_port),
+                 "--dir", str(self.directory), "--save", "", "--appendonly", "no",
+                 "--requirepass", PASSWORD],
+                stdout=output, stderr=subprocess.STDOUT,
+            )
+        until(lambda: redis_ping(self.client), "isolated Redis")
+
+    def stop(self, process):
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+    def start_ingestor(self, binary, config):
+        cfg = self.directory / "ingestor.toml"
+        cfg.write_text(config)
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        with (self.directory / "ingestor.log").open("ab") as output:
+            self.ingestor = subprocess.Popen(
+                [str(binary), "-c", str(cfg)], cwd=self.directory, env=env,
+                stdout=output, stderr=subprocess.STDOUT,
+            )
+
+    def config(self, *, logging=True, metrics=True, chunks=16, extra=""):
+        host, port = self.http.server_address
+        return f"""
+enable_logging = {str(logging).lower()}
+enable_metrics = {str(metrics).lower()}
+
+[redis]
+chunk_size = {chunks}
+blocktime_millis = 40
+consumer_group = "oracle"
+consumer_id = "reader"
+
+[redis.url]
+url = "redis://:{PASSWORD}@127.0.0.1"
+port = {self.redis_port}
+
+[loki]
+url = "http://{host}:{port}/loki"
+auth = {{ username = "loki", password = "loki-test-pass" }}
+chunk_size = 16
+beamline_name = "test_beamline"
+push_interval = {{ Millis = 25 }}
+
+[metrics]
+url = "http://{host}:{port}/mimir"
+auth = {{ username = "mimir", password = "mimir-test-pass" }}
+watchdog_interval = {{ Secondly = 1 }}
+publish_interval = {{ Millis = 25 }}
+
+{extra}
+"""
+
+    def entries(self, *values, stream="user/log"):
+        with self.client.pipeline() as pipe:
+            for value in values:
+                fields = {"missing": "data"} if value is None else {"data": value}
+                pipe.xadd(stream, fields)
+            pipe.execute()
+
+    def requests(self, path):
+        return [r for r in self.http.capture() if r.path == path]
+
+    def rows(self, path):
+        return [(row, request.received) for request in self.requests(path) for row in request.rows]
+
+    def named(self, name):
+        return [(row, received) for row, received in self.rows("/mimir") if row[0]["__name__"] == name]
+
+    def pending(self):
+        return self.client.xpending("user/log", "oracle")["pending"]
+
+    def acked(self):
+        return self.pending() == 0
+
+    def log(self):
+        path = self.directory / "ingestor.log"
+        return path.read_text(errors="replace")[-6000:] if path.exists() else ""
+
+
+@contextlib.contextmanager
+def isolated(redis_binary, policy=succeed):
+    with tempfile.TemporaryDirectory(prefix="bec-differential-") as directory:
+        with socket.socket() as port:
+            port.bind(("127.0.0.1", 0))
+            redis_port = port.getsockname()[1]
+        with HTTPServer(policy) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            env = Environment(directory, server, redis_port, redis_binary)
+            try:
+                yield env
+            except Exception:
+                print(env.log(), flush=True)
+                redis_log = env.directory / "redis.log"
+                if redis_log.exists():
+                    print(redis_log.read_text(errors="replace")[-2000:], flush=True)
+                raise
+            finally:
+                env.stop(env.ingestor)
+                env.stop(env.redis_process)
+                env.client.close()
+                server.shutdown()
+                thread.join()
+
+
+def log_rows(env):
+    result = []
+    for (labels, timestamp, text, metadata), received in env.rows("/loki"):
+        if text == SYNTHETIC:
+            assert received - 15_000 <= int(timestamp)//1_000_000 <= received + 100, timestamp
+            timestamp = "synthetic wall clock"
+        result.append([labels, timestamp, text, metadata])
+    return result
+
+
+def assert_headers(requests, expected):
+    assert requests, "no requests captured"
+    for request in requests:
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        for name, value in expected.items():
+            assert headers.get(name) == value, (name, headers)
+
+
+def metric_rows(env):
+    output = []
+    for (labels, value, timestamp), received in env.rows("/mimir"):
+        name = labels["__name__"]
+        if name in SYSTEM_METRICS or name in {"service_statuses", "deployment"}:
+            assert received - 4_000 <= timestamp <= received + 100, (name, timestamp, received)
+            timestamp = "sample wall clock"
+        if name in SYSTEM_METRICS:
+            if name == "cpu_usage_pc":
+                assert 0 <= value <= 100, value
+            else:
+                assert 0 < value and value % 1024 == 0, value
+            value = "host measurement"
+        elif not math.isfinite(value):
+            value = repr(value)
+        output.append([labels, value, timestamp])
+    return output
+
+
+def semantic(binary, redis_binary):
+    with isolated(redis_binary) as env:
+        env.start_redis()
+        env.entries(None, log("valid ①", exception={"z": True, "a": "quoted \"value\""}, unexpected=True),
+                    log("extreme", timestamp=1e30, line=(1 << 64)-1, level="ERROR"))
+        env.entries(log("should ignore the secondary stream"), stream="info/log")
+        for service, value in zip(SERVICE_NAMES, (0, 2, -1, "ERROR", 1)):
+            key = f"user/services/status/{service}"
+            env.client.set(key, status(service, value))
+        env.client.set("metric:fast", dynamic({"-i64": -(1 << 63), "-bool": True,
+                       "-float": 5.25, "-positive": (1 << 64)-1}))
+        env.client.set("metric:slow", dynamic({"-s": {
+            "value": "busy", "possible_values": ["idle", "busy"]}}))
+        env.start_ingestor(binary, env.config(extra="""
+[metrics.dynamic]
+fast = { read_type = { Poll = { Millis = 180 } }, key = "metric:fast" }
+slow = { read_type = { Poll = { Millis = 370 } }, key = "metric:slow" }
+events = { read_type = "PubSub", key = "metric:events" }
+"""))
+        until(lambda: len(env.rows("/loki")) == 2 and env.acked(), "valid log acknowledgements")
+        env.entries(log("same batch loss"), b"\xc1")
+        until(lambda: len(env.rows("/loki")) >= 3 and env.acked(), "malformed batch acknowledgement")
+        env.entries(log("missing line", missing="line"))
+        until(lambda: len(env.rows("/loki")) >= 4 and env.acked(), "missing field acknowledgement")
+        until(lambda: env.client.pubsub_numsub("metric:events")[0][1] == 1, "Pub/Sub subscription")
+        env.client.publish("metric:events", b"\xc1")
+        env.client.publish("metric:events", dynamic({
+            "-finite": -0.5, "-infinite": float("inf"), "-nan": float("nan"),
+            "-negtime": False, "-legacy": {"value": "legacy"},
+            "-mode": {"value": "on", "possible_values": ["off", "on"]},
+        }, timestamp=-2.5))
+        until(lambda: len(env.named("fast-i64")) >= 5 and len(env.named("slow-s")) >= 6,
+              "both polling intervals")
+        until(lambda: len(env.named("events-mode")) == 2 and len(env.named("service_statuses")) >= 30,
+              "Pub/Sub and service statuses")
+        counts = [len(env.named(name)) for name in SYSTEM_METRICS]
+        assert counts == [1, 1, 1], f"system metric counts: {counts}"
+        for name, low, high in (("fast-i64", 110, 260), ("slow-s", 280, 465)):
+            cadence = sorted({received for _, received in env.named(name)})[:3]
+            assert len(cadence) == 3, (name, cadence)
+            assert low <= (cadence[-1] - cadence[0]) / 2 <= high, (name, cadence)
+        assert_headers(env.requests("/loki"), {
+            "content-type": "application/json", "authorization": "Basic bG9raTpsb2tpLXRlc3QtcGFzcw=="
+        })
+        assert_headers(env.requests("/mimir"), {
+            "content-type": "application/x-protobuf", "content-encoding": "snappy",
+            "authorization": "Basic bWltaXI6bWltaXItdGVzdC1wYXNz",
+            "user-agent": "bec_log_ingestor v1.14.6",
+        })
+        logs = log_rows(env)
+        assert len(logs) == 4, logs
+        # Every poll must match semantically. Compare unique rows because the observation
+        # window straddles different ticks. Cadence and event counts are asserted separately.
+        metrics = metric_rows(env)
+        event_rows = [m for m in metrics if m[0]["__name__"].startswith("events")]
+        non_events = [m for m in metrics if not m[0]["__name__"].startswith("events")]
+        assert len(event_rows) == 6, event_rows
+        return {"logs": sorted(canonical(row) for row in logs),
+                "event_metrics": sorted(canonical(row) for row in event_rows),
+                "polled_metrics": sorted({canonical(row) for row in non_events})}
+
+
+def pending(binary, redis_binary):
+    with isolated(redis_binary) as env:
+        env.start_redis()
+        stream = "info/log"
+        env.entries(log("own pending"), log("other pending"), log("deleted pending"), log("new"),
+                    stream=stream)
+        env.client.xgroup_create(stream, "oracle", id="0")
+        env.client.xreadgroup("oracle", "reader", {stream: ">"}, count=1)
+        env.client.xreadgroup("oracle", "other", {stream: ">"}, count=1)
+        deleted = env.client.xreadgroup("oracle", "reader", {stream: ">"}, count=1)
+        env.client.xdel(stream, deleted[0][1][0][0])
+        env.start_ingestor(binary, env.config(metrics=False))
+        until(lambda: len(env.rows("/loki")) == 2 and
+              env.client.xpending(stream, "oracle")["pending"] == 1,
+              "pending replay, trimmed acknowledgement and new records")
+        rows = log_rows(env)
+        assert [row[2] for row in rows] == ["own pending", "new"], rows
+        pending_entries = env.client.xpending_range(stream, "oracle", "-", "+", 10)
+        assert [entry["consumer"] for entry in pending_entries] == [b"other"], pending_entries
+        return rows
+
+
+def failure(binary, redis_binary):
+    def policy(request, ordinal):
+        if request.path == "/loki" and ordinal == 1:
+            return 400, "entry timestamp too old", 0
+        if request.path == "/loki" and ordinal == 3:
+            return 500, "unmarshalerDecoder: Value is string", 0
+        return succeed(request, ordinal)
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.entries(log("retimestamp"))
+        env.start_ingestor(binary, env.config(metrics=False))
+        until(lambda: len(env.rows("/loki")) >= 2 and env.acked(), "retimestamp and ACK")
+        env.entries(log("poison"))
+        assert env.ingestor.wait(timeout=8) == 69, env.log()
+        assert env.acked(), "poison log was not acknowledged"
+        assert not env.requests("/mimir"), "metrics enabled unexpectedly"
+        logs = log_rows(env)
+        assert len(logs) == 3, logs
+        _, received = env.rows("/loki")[1]
+        assert received - 2000 <= int(logs[1][1])//1_000_000 <= received + 100, logs[1]
+        logs[1][1] = "rescue wall clock"
+        return logs
+
+
+def retry(binary, redis_binary):
+    def policy(request, ordinal):
+        if request.path == "/loki":
+            if ordinal <= 2:
+                return 429, "rate limited", 0
+            return 204, "", 0.4
+        if ordinal == 1:
+            return 503, "InstancesCount <= 0", 0
+        return 204, "", 0
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.entries(log("retry identity"))
+        env.client.set("metric:sequence", dynamic({"-counter": 123}))
+        env.start_ingestor(binary, env.config(extra="""
+[metrics.dynamic]
+seq = { read_type = { Poll = { Millis = 120 } }, key = "metric:sequence" }
+"""))
+        until(lambda: len(env.requests("/loki")) == 1, "initial retryable Loki request")
+        until(lambda: len(env.requests("/mimir")) >= 2, "Mimir continuing after permanent failure")
+        assert env.pending() == 1, "Loki retriable request acknowledged prematurely"
+        until(lambda: len(env.requests("/loki")) == 3 and env.acked(), "retry and delayed Loki success",
+              timeout=18)
+        requests = env.requests("/loki")
+        assert len(requests) == 3
+        for prev, next_request in zip(requests, requests[1:]):
+            assert next_request.received - prev.received >= 4900, (prev, next_request)
+        rows = log_rows(env)
+        assert len(rows) == 3 and rows[0] == rows[1] == rows[2], rows
+        assert env.named("seq-counter"), "Mimir never recovered"
+        return rows
+
+
+def startup(binary, redis_binary):
+    statuses = []
+    for config in (None, "invalid TOML", "both disabled", "Redis unavailable"):
+        with isolated(redis_binary) as env:
+            if config is None:
+                result = subprocess.run([str(binary), "-c", str(env.directory / "missing.toml")],
+                                        capture_output=True, timeout=5)
+                code = result.returncode
+                assert code == 1, (config, code, result)
+            else:
+                config_text = {
+                    "invalid TOML": "[",
+                    "both disabled": env.config(logging=False, metrics=False),
+                    "Redis unavailable": env.config(logging=False),
+                }[config]
+                env.start_ingestor(binary, config_text)
+                code = env.ingestor.wait(timeout=5)
+                if config == "invalid TOML":
+                    assert code != 0, (config, code)
+                else:
+                    assert code == 69, (config, code)
+            assert not env.http.capture()
+            statuses.append([config, code])
+    return statuses
+
+
+def recovery(binary, redis_binary):
+    def policy(request, _ordinal):
+        return 204, "", 0.075 if request.path == "/loki" else 0
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        count = 320
+        env.entries(*(log(f"stress-{number:04d}") for number in range(count)))
+        env.client.set("metric:recover", dynamic({"-before": 1}))
+        env.start_ingestor(binary, env.config(extra="""
+[metrics.dynamic]
+recover = { read_type = { Poll = { Millis = 60 } }, key = "metric:recover" }
+recover_pubsub = { read_type = "PubSub", key = "metric:recover-pubsub" }
+"""))
+        until(lambda: len(env.rows("/loki")) >= count and env.acked(), "all high-frequency logs",
+              timeout=15)
+        until(lambda: env.named("recover-before"), "initial polling")
+        until(lambda: env.client.pubsub_numsub("metric:recover-pubsub")[0][1] == 1,
+              "initial Pub/Sub subscription")
+        env.stop(env.redis_process)
+        time.sleep(0.4)
+        env.start_redis()
+        env.entries(log("after reconnect"))
+        env.client.set("metric:recover", dynamic({"-after": 2}))
+        until(lambda: env.named("recover-after"), "polling reconnect")
+        until(lambda: env.client.pubsub_numsub("metric:recover-pubsub")[0][1] == 1,
+              "Pub/Sub reconnect", timeout=12)
+        env.client.publish("metric:recover-pubsub", dynamic({"-after": 3}))
+        until(lambda: env.named("recover_pubsub-after"), "reconnected Pub/Sub sample")
+        until(lambda: len(env.rows("/loki")) == count + 1 and env.acked(),
+              "reconnected log stream", timeout=12)
+        logs = log_rows(env)
+        expected = [f"stress-{n:04d}" for n in range(count)] + ["after reconnect"]
+        assert [row[2] for row in logs] == expected, "log ordering, loss or duplication"
+        return logs
+
+
+def shutdown(binary, redis_binary):
+    def policy(request, _ordinal):
+        return 204, "", 3 if request.path == "/loki" else 0
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.entries(log("in flight"), log("also in flight"))
+        env.start_ingestor(binary, env.config(metrics=False))
+        until(lambda: len(env.rows("/loki")) == 2, "in-flight log push")
+        assert env.pending() == 2
+        env.ingestor.send_signal(signal.SIGTERM)
+        code = env.ingestor.wait(timeout=6)
+        assert code in (-signal.SIGTERM, 0, 128 + signal.SIGTERM), code
+        # Rust exits immediately with both records pending. A graceful drain is
+        # operationally meaningful, so record pending count and require explicit parity.
+        return {"pending_after_SIGTERM": env.pending(), "logs": log_rows(env)}
+
+
+def mimir_retry(binary, redis_binary):
+    captured = []
+
+    def policy(request, _ordinal):
+        if not any(labels["__name__"] == "seq-counter" for labels, *_ in request.rows):
+            return succeed(request, _ordinal)
+        captured.append(request)
+        if len(captured) == 1:
+            return 400, "sample timestamp too old", 0
+        if len(captured) == 2:
+            return 502, "generic downstream failure", 0
+        return succeed(request, _ordinal)
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.start_ingestor(binary, env.config(logging=False, extra="""
+[metrics.dynamic]
+seq = { read_type = "PubSub", key = "metric:sequence" }
+"""))
+        until(lambda: env.client.pubsub_numsub("metric:sequence")[0][1] == 1, "Pub/Sub subscription")
+        env.client.publish("metric:sequence", dynamic({"-counter": 123}))
+        until(lambda: len(captured) >= 3, "Mimir remediated retry")
+        assert captured[2].received - captured[1].received >= 4900, captured
+        sample_rows = [[row for row in request.rows if row[0]["__name__"] == "seq-counter"]
+                       for request in captured]
+        first, second, third = sample_rows
+        assert first[0][2] == 1700000000125, first
+        assert second == third, (second, third)
+        assert captured[1].received - 2000 <= second[0][2] <= captured[1].received + 100, second
+        return [first, [(second[0][0], second[0][1], "rescue wall clock")]]
+
+
+def backpressure(binary, redis_binary):
+    def policy(request, ordinal):
+        return 204, "", 3 if ordinal == 1 else 0
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.start_ingestor(binary, env.config(logging=False, extra="""
+[metrics.dynamic]
+burst = { read_type = "PubSub", key = "metric:burst" }
+"""))
+        until(lambda: env.client.pubsub_numsub("metric:burst")[0][1] == 1, "Pub/Sub subscription")
+        until(lambda: env.requests("/mimir"), "blocked write")
+        total = 4096
+        with env.client.pipeline(transaction=False) as pipe:
+            for number in range(total):
+                pipe.publish("metric:burst", dynamic({"-value": number}))
+            pipe.execute()
+        until(lambda: len(env.named("burst-value")) >= total, "metrics backlog recovery", timeout=20)
+        rows = env.named("burst-value")
+        assert [int(row[1]) for row, _ in rows] == list(range(total)), "loss, duplication or reorder"
+        return [rows[0][0], rows[-1][0], len(rows)]
+
+
+def timeout(binary, redis_binary):
+    def policy(request, ordinal):
+        return 204, "", 32 if ordinal == 1 else 0
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.entries(log("slow downstream timed out"))
+        env.start_ingestor(binary, env.config(metrics=False))
+        until(lambda: len(env.requests("/loki")) >= 2 and env.acked(),
+              "retry after HTTP deadline", timeout=43)
+        first, second = env.requests("/loki")
+        elapsed = second.received - first.received
+        assert 34_500 <= elapsed <= 39_000, elapsed
+        rows = log_rows(env)
+        assert rows[0] == rows[1], rows
+        return rows
+
+
+DEFAULT_SCENARIOS = (semantic, pending, failure, retry, startup, recovery, shutdown, mimir_retry, backpressure)
+SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout)}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def main():
+    global SNAPPY
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rust", type=pathlib.Path, required=True,
+                        help=f"binary built from Rust reference {REFERENCE}")
+    parser.add_argument("--candidate", type=pathlib.Path,
+                        help="Go executable, or omit to validate the oracle")
+    parser.add_argument("--redis-server", default="redis-server")
+    parser.add_argument("--scenario", action="append", choices=SCENARIOS)
+    args = parser.parse_args()
+    SNAPPY = Snappy()
+    redis_binary = shutil.which(args.redis_server)
+    if redis_binary is None:
+        parser.error(f"Redis executable not found: {args.redis_server}")
+    binaries = [args.rust.resolve()]
+    if args.candidate:
+        binaries.append(args.candidate.resolve())
+    for binary in binaries:
+        if not os.access(binary, os.X_OK):
+            parser.error(f"executable not found: {binary}")
+    different = []
+    for name in args.scenario or [fn.__name__ for fn in DEFAULT_SCENARIOS]:
+        case = SCENARIOS[name]
+        print(f"{name}: Rust reference", flush=True)
+        expected = case(binaries[0], redis_binary)
+        if len(binaries) == 1:
+            continue
+        print(f"{name}: candidate", flush=True)
+        observed = case(binaries[1], redis_binary)
+        a, b = (json.dumps(value, indent=2, sort_keys=True).splitlines()
+                for value in (expected, observed))
+        if a != b:
+            different.append(name)
+            print("\n".join(difflib.unified_diff(a, b, "Rust", "Candidate")))
+    if different:
+        parser.exit(1, f"Behavioural differences: {', '.join(different)}\n")
+    print("All requested scenarios passed")
+
+
+if __name__ == "__main__":
+    main()

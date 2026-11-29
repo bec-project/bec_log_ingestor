@@ -1,0 +1,51 @@
+# Rust oracle and differential testing
+
+Build the pinned Rust commit and the Go candidate. The reference is
+`9287bf8c58dc4393e672c87f32eee8b2cd17e2b6`. A clean working tree at the
+reference can be built with `cargo build --locked --release`. Rust sources
+remain available in the migration checkout. Build dependencies include
+Clang, CMake, and protoc. The harness requires Redis, Python 3.10 or newer,
+and the Snappy shared library. Python is a test dependency only.
+
+```sh
+python -m pip install -r tests/differential/requirements.txt
+python -B tests/differential/run.py \
+    --rust target/release/bec_log_ingestor \
+    --candidate /path/to/bec_log_ingestor
+```
+
+Omit `--candidate` to exercise the oracle alone. Pass `--scenario` once
+per requested scenario. The `timeout` scenario is opt-in and takes about
+35 seconds per binary. Both executables must run on the same host. The
+test starts its own password-protected Redis and HTTP capture server on
+loopback for each process and removes temporary state after each case.
+
+- `semantic` checks stream preference, acknowledgments, record validation,
+  malformed batch substitution, nested BEC envelopes, integer boundaries,
+  non-finite metric values, timestamps, two polling rates, Pub/Sub, system
+  measurements, service labels, authentication, and remote-write headers.
+- `pending` checks fallback to `info/log`, replay of the configured consumer's
+  pending entries, and acknowledgement of a trimmed stream entry.
+- `failure` checks timestamp rescue and acknowledgement of a permanent
+  Loki failure before the service exits.
+- `retry` checks Loki retry payload and timing, acknowledgement after delayed
+  success, and recovery after a non-retryable Mimir response.
+- `startup` checks missing and malformed configuration, disabled services,
+  and unavailable Redis with metrics alone.
+- `recovery` checks authenticated Redis restart, log ordering under high
+  load and slow downstream response, and polling and Pub/Sub reconnection.
+- `shutdown` checks exit and the Redis pending count during a delayed push.
+- `mimir_retry` checks timestamp rescue followed by a retryable Mimir
+  error and checks for identical samples across retries.
+- `backpressure` checks loss and ordering for 4,096 Pub/Sub updates while
+  the first Mimir request is blocked.
+- `timeout` checks the 30-second downstream deadline and subsequent
+  five-second retry delay.
+
+HTTP payloads are decoded to semantic rows before comparison. Tests
+validate receipt-relative bounds before replacing service-generated wall
+clock values, and validate the expected physical range of system metrics
+before replacing their varying values. The log recovery case checks full
+ordering. The semantic case normalizes stream batching and label order.
+It compares unique repeated polling rows over the sampling window and
+independently tests poll cadence and exact Pub/Sub event counts.
