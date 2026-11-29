@@ -24,10 +24,13 @@ loopback for each process and removes temporary state after each case.
   malformed batch substitution, nested BEC envelopes, integer boundaries,
   non-finite metric values, timestamps, two polling rates, Pub/Sub, system
   measurements, service labels, authentication, and remote-write headers.
+- `invalid_codec` checks non-JSON exception content and invalid metric metadata.
 - `pending` checks fallback to `info/log`, replay of the configured consumer's
   pending entries, and acknowledgement of a trimmed stream entry.
 - `failure` checks timestamp rescue and acknowledgement of a permanent
   Loki failure before the service exits.
+- `response_body` checks acknowledgement after successful headers while the
+  downstream response body is delayed.
 - `retry` checks Loki retry payload and timing, acknowledgement after delayed
   success, and recovery after a non-retryable Mimir response.
 - `startup` checks missing and malformed configuration, disabled services,

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 
+import msgpack
 import redis
 
 from fixtures import dynamic, log, status
@@ -97,11 +98,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.server.requests.append(request)
                 ordinal = self.server.ordinals.get(request.path, 0) + 1
                 self.server.ordinals[request.path] = ordinal
-            code, reply, delay = self.server.policy(request, ordinal)
+            code, reply, delay, *body_delay = self.server.policy(request, ordinal)
             if delay:
                 time.sleep(delay)
             self.send_response(code)
+            if body_delay:
+                self.send_header("Content-Length", str(len(reply.encode())))
             self.end_headers()
+            if body_delay:
+                self.wfile.flush()
+                time.sleep(body_delay[0])
             if reply:
                 self.wfile.write(reply.encode())
         except (BrokenPipeError, ConnectionResetError):
@@ -347,6 +353,46 @@ events = { read_type = "PubSub", key = "metric:events" }
                 "polled_metrics": sorted({canonical(row) for row in non_events})}
 
 
+def response_body(binary, redis_binary):
+    def policy(_request, _ordinal):
+        return 200, "success", 0, 3
+
+    with isolated(redis_binary, policy) as env:
+        env.start_redis()
+        env.entries(log("acknowledge on successful headers"))
+        env.start_ingestor(binary, env.config(metrics=False))
+        until(lambda: env.rows("/loki"), "successful Loki response")
+        until(lambda: env.acked(), "acknowledgement before response body", timeout=1.5)
+        return log_rows(env)
+
+
+def invalid_codec(binary, redis_binary):
+    def modified(payload, rewrite):
+        decoded = msgpack.unpackb(payload, raw=False)
+        rewrite(decoded["__bec_codec__"]["data"])
+        return msgpack.packb(decoded, use_bin_type=True)
+
+    with isolated(redis_binary) as env:
+        env.start_redis()
+        invalid = modified(log("binary exception"), lambda data: (
+            data["log_msg"]["record"].update(exception=b"binary")
+        ))
+        env.entries(invalid)
+        env.client.set("metric:invalid", modified(
+            dynamic({"-invalid": True}), lambda data: data.update(metadata=[42])
+        ))
+        env.start_ingestor(binary, env.config(extra="""
+[metrics.dynamic]
+poll = { read_type = { Poll = { Millis = 100 } }, key = "metric:invalid" }
+"""))
+        until(lambda: env.rows("/loki") and env.acked(), "invalid payload acknowledgement")
+        time.sleep(0.25)
+        logs = log_rows(env)
+        assert [row[2] for row in logs] == [SYNTHETIC], logs
+        assert not env.named("poll-invalid"), "invalid metric metadata produced a sample"
+        return logs
+
+
 def pending(binary, redis_binary):
     with isolated(redis_binary) as env:
         env.start_redis()
@@ -581,7 +627,8 @@ def timeout(binary, redis_binary):
         return rows
 
 
-DEFAULT_SCENARIOS = (semantic, pending, failure, retry, startup, recovery, shutdown, mimir_retry, backpressure)
+DEFAULT_SCENARIOS = (semantic, invalid_codec, pending, failure, response_body, retry, startup, recovery,
+                     shutdown, mimir_retry, backpressure)
 SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout)}
 
 
