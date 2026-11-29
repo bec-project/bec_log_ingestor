@@ -1,0 +1,85 @@
+name: Go migration verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l beccodec cmd internal)"
+      - run: sudo apt-get update && sudo apt-get install -y redis-server
+      - run: BEC_LOCAL_INTEGRATION=1 go test -race -coverprofile=go-coverage.out ./...
+      - run: go vet ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      - run: go test ./beccodec -run '^$' -fuzz '^FuzzDecode$' -fuzztime 20s
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Go coverage
+          path: go-coverage.out
+
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y redis-server protobuf-compiler clang cmake libsnappy1v5
+      - run: pip install -r tests/differential/requirements.txt
+      - run: |
+          git worktree add --detach /tmp/bec-rust-reference 9287bf8c58dc4393e672c87f32eee8b2cd17e2b6
+          cargo build --locked --release --manifest-path /tmp/bec-rust-reference/Cargo.toml
+      - run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/bec_log_ingestor ./cmd/bec_log_ingestor
+      - run: |
+          python -B tests/differential/run.py \
+            --rust /tmp/bec-rust-reference/target/release/bec_log_ingestor --candidate /tmp/bec_log_ingestor
+          python -B tests/differential/run.py \
+            --rust /tmp/bec-rust-reference/target/release/bec_log_ingestor --candidate /tmp/bec_log_ingestor \
+            --scenario tls --scenario timeout
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y rpm cpio
+      - run: cargo install --locked cargo-generate-rpm --version 0.21.1
+      - run: bash install/build_go_rpm
+      - run: |
+          rpm -qpl target/go-rpm/packages/*.rpm
+          rpm -qp --scripts target/go-rpm/packages/*.rpm
+          rpm2cpio target/go-rpm/packages/*.rpm | cpio --extract --to-stdout "*usr/local/bin/bec_log_ingestor" | cmp - target/go-rpm/x86_64-unknown-linux-musl/release/bec_log_ingestor
+          file target/go-rpm/x86_64-unknown-linux-musl/release/bec_log_ingestor | grep 'statically linked'
+          target/go-rpm/x86_64-unknown-linux-musl/release/bec_log_ingestor --version
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o /tmp/bec_log_ingestor-linux-arm64 ./cmd/bec_log_ingestor
+      - run: |
+          tests/deployment/rpm_smoke.sh target/go-rpm/packages/*.rpm \
+            target/go-rpm/x86_64-unknown-linux-musl/release/bec_log_ingestor
+      - run: file target/go-rpm/x86_64-unknown-linux-musl/release/bec_log_ingestor /tmp/bec_log_ingestor-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Go candidate RPM and arm64 binary
+          path: |
+            target/go-rpm/packages/*.rpm
+            /tmp/bec_log_ingestor-linux-arm64

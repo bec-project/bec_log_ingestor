@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+test -n "$version"
+
+# The existing RPM manifest defines the installed paths and scriptlets.
+# Stage the standalone Go binary where the RPM builder expects its input.
+staging=target/go-rpm
+triple=x86_64-unknown-linux-musl
+stage="$staging/$triple/release"
+packages="$staging/packages"
+mkdir -p "$stage" "$packages"
+temporary=$(mktemp "$stage/.bec_log_ingestor.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+  -ldflags "-s -w -X github.com/bec-project/bec_log_ingestor/internal/ingest.Version=$version" \
+  -o "$temporary" ./cmd/bec_log_ingestor
+mv -- "$temporary" "$stage/bec_log_ingestor"
+
+cargo generate-rpm --target "$triple" --target-dir "$staging" --output "$packages" "$@"

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Verify a candidate RPM in an isolated EL9 container without starting services.
+set -euo pipefail
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "Usage: $0 RPM BUILT_BINARY [PUBLIC_SIGNING_KEY]" >&2
+  exit 2
+fi
+package=$1
+binary=$2
+key=${3:-}
+expected=$(sha256sum "$binary" | cut -d ' ' -f1)
+image=${BEC_EL9_IMAGE:-docker.io/library/rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4}
+container=$(docker run -d --network none "$image" sleep 300)
+trap 'docker rm -f "$container" >/dev/null' EXIT
+
+docker cp "$package" "$container:/tmp/bec-package.rpm"
+if [[ -n "$key" ]]; then
+  docker cp "$key" "$container:/tmp/public.asc"
+  docker exec "$container" rpm --import /tmp/public.asc
+fi
+
+docker exec -i "$container" bash -s -- "$expected" <<'INNER'
+set -euo pipefail
+cat /etc/redhat-release
+rpm -Kv /tmp/bec-package.rpm
+rpm -qplv /tmp/bec-package.rpm
+rpm -qp --scripts /tmp/bec-package.rpm
+rpm -Uvh --nopost /tmp/bec-package.rpm
+rpm -V bec_log_ingestor
+printf '%s  %s\n' "$1" /usr/local/bin/bec_log_ingestor | sha256sum --check
+id bec_log_ingestor
+runuser -u bec_log_ingestor -- /usr/local/bin/bec_log_ingestor --version
+test -f /lib/systemd/system/bec_log_ingestor.service
+test -f /lib/systemd/system/bec_log_ingestor-config.service
+test -f /lib/systemd/system/bec_log_ingestor-config.path
+INNER

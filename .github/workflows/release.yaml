@@ -26,41 +26,49 @@ jobs:
   build-rpm:
     name: Build and push RPM
     runs-on: "ubuntu-latest"
-    env:
-      AWS_LC_SYS_CMAKE_BUILDER: 1
     needs: release
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: actions/setup-go@v6
         with:
-          toolchain: stable
+          go-version-file: go.mod
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Install packaging toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Build RPM
+      - name: Build and sign Go RPM
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
         run: |
-          # In case checkout didn't catch the commit from release, pull after setting up toolchain
-          cargo install cross
-          git pull
-          cross build --release --target x86_64-unknown-linux-musl
-          strip -s target/x86_64-unknown-linux-musl/release/bec_log_ingestor
-          cargo install cargo-generate-rpm
-          cargo generate-rpm --signing-key=<(echo "${{ secrets.RPM_SIGNING_KEY }}")
+          git pull --ff-only
+          test -n "$RPM_SIGNING_KEY"
+          cargo install --locked cargo-generate-rpm --version 0.21.1
+          bash install/build_go_rpm --signing-key=<(printf '%s\n' "$RPM_SIGNING_KEY")
+
+      - name: Build standalone Go arm64 binary
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+            -ldflags "-s -w -X github.com/bec-project/bec_log_ingestor/internal/ingest.Version=$version" \
+            -o target/bec_log_ingestor-linux-arm64 ./cmd/bec_log_ingestor
 
       - uses: actions/upload-artifact@v4
         with:
-          name: RPM artifact
-          path: target/generate-rpm/*.rpm
+          name: Go release binaries and signed RPM
+          path: |
+            target/go-rpm/packages/*.rpm
+            target/go-rpm/x86_64-unknown-linux-musl/release/bec_log_ingestor
+            target/bec_log_ingestor-linux-arm64
 
       - name: Push to Gitea registry
+        env:
+          GITEA_REGISTRY_TOKEN: ${{ secrets.GITEA_REGISTRY_TOKEN }}
         run: |
-          for pkg in target/generate-rpm/*.rpm; do
-            curl -X PUT \
-              --user "${{ secrets.GITEA_REGISTRY_TOKEN }}" \
+          for pkg in target/go-rpm/packages/*.rpm; do
+            curl --fail-with-body -X PUT \
+              --user "$GITEA_REGISTRY_TOKEN" \
               --upload-file  "$pkg" \
               "https://gitea.psi.ch/api/packages/bec/rpm/upload"
           done
