@@ -13,6 +13,7 @@ import pathlib
 import signal
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -126,26 +127,32 @@ def succeed(_request, _ordinal):
 
 
 class Environment:
-    def __init__(self, directory, server, redis_port, redis_binary):
+    def __init__(self, directory, server, redis_port, redis_binary, tls):
         self.directory = pathlib.Path(directory)
         self.http = server
         self.redis_port = redis_port
         self.redis_binary = redis_binary
+        self.tls = tls
+        tls_options = {"ssl": True, "ssl_ca_certs": str(tls.ca)} if tls else {}
         self.client = redis.Redis(
             host="127.0.0.1", port=redis_port, password=PASSWORD,
-            socket_timeout=1, socket_connect_timeout=1,
+            socket_timeout=1, socket_connect_timeout=1, **tls_options,
         )
         self.redis_process = None
         self.ingestor = None
 
     def start_redis(self):
+        args = [self.redis_binary, "--bind", "127.0.0.1",
+                "--dir", str(self.directory), "--save", "", "--appendonly", "no",
+                "--requirepass", PASSWORD]
+        if self.tls:
+            args += ["--port", "0", "--tls-port", str(self.redis_port), "--tls-auth-clients", "no",
+                     "--tls-cert-file", str(self.tls.cert), "--tls-key-file", str(self.tls.key),
+                     "--tls-ca-cert-file", str(self.tls.ca)]
+        else:
+            args += ["--port", str(self.redis_port)]
         with (self.directory / "redis.log").open("ab") as output:
-            self.redis_process = subprocess.Popen(
-                [self.redis_binary, "--bind", "127.0.0.1", "--port", str(self.redis_port),
-                 "--dir", str(self.directory), "--save", "", "--appendonly", "no",
-                 "--requirepass", PASSWORD],
-                stdout=output, stderr=subprocess.STDOUT,
-            )
+            self.redis_process = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT)
         until(lambda: redis_ping(self.client), "isolated Redis")
 
     def stop(self, process):
@@ -163,6 +170,8 @@ class Environment:
         cfg.write_text(config)
         env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
         env["NO_PROXY"] = "127.0.0.1,localhost"
+        if self.tls:
+            env["SSL_CERT_FILE"] = str(self.tls.ca)
         with (self.directory / "ingestor.log").open("ab") as output:
             self.ingestor = subprocess.Popen(
                 [str(binary), "-c", str(cfg)], cwd=self.directory, env=env,
@@ -171,6 +180,7 @@ class Environment:
 
     def config(self, *, logging=True, metrics=True, chunks=16, extra=""):
         host, port = self.http.server_address
+        redis_scheme, http_scheme = ("rediss", "https") if self.tls else ("redis", "http")
         return f"""
 enable_logging = {str(logging).lower()}
 enable_metrics = {str(metrics).lower()}
@@ -182,18 +192,18 @@ consumer_group = "oracle"
 consumer_id = "reader"
 
 [redis.url]
-url = "redis://:{PASSWORD}@127.0.0.1"
+url = "{redis_scheme}://:{PASSWORD}@127.0.0.1"
 port = {self.redis_port}
 
 [loki]
-url = "http://{host}:{port}/loki"
+url = "{http_scheme}://{host}:{port}/loki"
 auth = {{ username = "loki", password = "loki-test-pass" }}
 chunk_size = 16
 beamline_name = "test_beamline"
 push_interval = {{ Millis = 25 }}
 
 [metrics]
-url = "http://{host}:{port}/mimir"
+url = "{http_scheme}://{host}:{port}/mimir"
 auth = {{ username = "mimir", password = "mimir-test-pass" }}
 watchdog_interval = {{ Secondly = 1 }}
 publish_interval = {{ Millis = 25 }}
@@ -228,16 +238,46 @@ publish_interval = {{ Millis = 25 }}
         return path.read_text(errors="replace")[-6000:] if path.exists() else ""
 
 
+@dataclasses.dataclass
+class Certificates:
+    ca: pathlib.Path
+    cert: pathlib.Path
+    key: pathlib.Path
+
+
+def certificates(directory):
+    root = pathlib.Path(directory)
+    result = Certificates(root / "ca.pem", root / "server.pem", root / "server.key")
+    extensions = root / "extensions"
+    extensions.write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, capture_output=True)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-subj", "/CN=BEC Differential Test CA", "-keyout", "ca.key", "-out", str(result.ca),
+            "-addext", "basicConstraints=critical,CA:TRUE")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1",
+            "-keyout", str(result.key), "-out", "server.csr")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", str(result.ca), "-CAkey", "ca.key",
+            "-CAcreateserial", "-out", str(result.cert), "-days", "2", "-extfile", str(extensions))
+    return result
+
+
 @contextlib.contextmanager
-def isolated(redis_binary, policy=succeed, *, retain_requests=True):
+def isolated(redis_binary, policy=succeed, *, retain_requests=True, tls=False):
     with tempfile.TemporaryDirectory(prefix="bec-differential-") as directory:
         with socket.socket() as port:
             port.bind(("127.0.0.1", 0))
             redis_port = port.getsockname()[1]
+        certs = certificates(directory) if tls else None
         with HTTPServer(policy, retain_requests) as server:
+            if certs:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(certs.cert, certs.key)
+                server.socket = context.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
-            env = Environment(directory, server, redis_port, redis_binary)
+            env = Environment(directory, server, redis_port, redis_binary, certs)
             try:
                 yield env
             except Exception:
@@ -609,6 +649,21 @@ burst = { read_type = "PubSub", key = "metric:burst" }
         return [rows[0][0], rows[-1][0], len(rows)]
 
 
+def tls(binary, redis_binary):
+    with isolated(redis_binary, tls=True) as env:
+        env.start_redis()
+        env.entries(log("authenticated TLS"))
+        env.start_ingestor(binary, env.config(extra="""
+[metrics.dynamic]
+secure = { read_type = "PubSub", key = "metric:secure" }
+"""))
+        until(lambda: env.client.pubsub_numsub("metric:secure")[0][1] == 1, "TLS subscription")
+        env.client.publish("metric:secure", dynamic({"-connected": True}))
+        until(lambda: env.rows("/loki") and env.acked(), "TLS Loki request and Redis ACK")
+        until(lambda: env.named("secure-connected"), "TLS Mimir request")
+        return {"logs": log_rows(env), "metrics": [row for row, _ in env.named("secure-connected")]}
+
+
 def timeout(binary, redis_binary):
     def policy(request, ordinal):
         return 204, "", 32 if ordinal == 1 else 0
@@ -629,7 +684,7 @@ def timeout(binary, redis_binary):
 
 DEFAULT_SCENARIOS = (semantic, invalid_codec, pending, failure, response_body, retry, startup, recovery,
                      shutdown, mimir_retry, backpressure)
-SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout)}
+SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls)}
 
 
 def canonical(value):

@@ -42,6 +42,9 @@ loopback for each process and removes temporary state after each case.
   error and checks for identical samples across retries.
 - `backpressure` checks loss and ordering for 4,096 Pub/Sub updates while
   the first Mimir request is blocked.
+- `tls` uses an ephemeral private CA to test authenticated Redis over TLS
+  and HTTPS to both downstreams. It requires `openssl` and a TLS-enabled
+  Redis build. This scenario is opt-in.
 - `timeout` checks the 30-second downstream deadline and subsequent
   five-second retry delay.
 
