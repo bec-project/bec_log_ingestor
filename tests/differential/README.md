@@ -40,7 +40,7 @@ loopback for each process and removes temporary state after each case.
 - `shutdown` checks exit and the Redis pending count during a delayed push.
 - `mimir_retry` checks timestamp rescue followed by a retryable Mimir
   error and checks for identical samples across retries.
-- `backpressure` checks loss and ordering for 4,096 Pub/Sub updates while
+- `backpressure` checks loss and ordering for 8,192 Pub/Sub updates while
   the first Mimir request is blocked.
 - `tls` uses an ephemeral private CA to test authenticated Redis over TLS
   and HTTPS to both downstreams. It requires `openssl` and a TLS-enabled

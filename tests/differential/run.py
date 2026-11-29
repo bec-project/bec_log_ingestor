@@ -638,7 +638,7 @@ burst = { read_type = "PubSub", key = "metric:burst" }
 """))
         until(lambda: env.client.pubsub_numsub("metric:burst")[0][1] == 1, "Pub/Sub subscription")
         until(lambda: env.requests("/mimir"), "blocked write")
-        total = 4096
+        total = 8192
         with env.client.pipeline(transaction=False) as pipe:
             for number in range(total):
                 pipe.publish("metric:burst", dynamic({"-value": number}))
