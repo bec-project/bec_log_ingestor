@@ -25,7 +25,20 @@ cat /etc/redhat-release
 rpm -Kv /tmp/bec-package.rpm
 rpm -qplv /tmp/bec-package.rpm
 rpm -qp --scripts /tmp/bec-package.rpm
-rpm -Uvh --nopost /tmp/bec-package.rpm
+# Capture the postinstall commands in this container, which has no live manager.
+# RPM sets scriptlet PATH to the system directories.
+cat >/usr/bin/systemctl <<'SCRIPT'
+#!/bin/sh
+printf '%s\n' "$*" >>/tmp/bec-systemctl.log
+SCRIPT
+chmod 755 /usr/bin/systemctl
+rpm -Uvh /tmp/bec-package.rpm
+cat >/tmp/bec-systemctl.expected <<'EXPECTED'
+daemon-reload
+enable --now bec_log_ingestor-config.path
+restart bec_log_ingestor.service
+EXPECTED
+[[ $(</tmp/bec-systemctl.expected) == "$(</tmp/bec-systemctl.log)" ]]
 rpm -V bec_log_ingestor
 printf '%s  %s\n' "$1" /usr/local/bin/bec_log_ingestor | sha256sum --check
 id bec_log_ingestor

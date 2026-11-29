@@ -136,7 +136,7 @@ class Environment:
         tls_options = {"ssl": True, "ssl_ca_certs": str(tls.ca)} if tls else {}
         self.client = redis.Redis(
             host="127.0.0.1", port=redis_port, password=PASSWORD,
-            socket_timeout=1, socket_connect_timeout=1, **tls_options,
+            protocol=2, socket_timeout=1, socket_connect_timeout=1, **tls_options,
         )
         self.redis_process = None
         self.ingestor = None

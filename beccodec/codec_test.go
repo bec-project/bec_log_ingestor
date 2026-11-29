@@ -53,6 +53,20 @@ func TestStatusUsesVariantIndex(t *testing.T) {
 }
 
 func FuzzDecode(f *testing.F) {
+	f.Add(representativeLog(f))
+	for _, seed := range []object{
+		wrapped("DynamicMetricMessage", object{"metrics": object{
+			"-level": wrapped("str", object{"value": "high", "possible_values": []string{"high", "low"}}),
+			"-count": wrapped("int", object{"value": int64(123)}),
+		}}),
+		wrapped("StatusMessage", object{"name": "DeviceServer", "status": wrapped("BECStatus", 2), "info": object{}}),
+	} {
+		data, err := msgpack.Marshal(seed)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data)
+	}
 	f.Add([]byte{0xc0})
 	f.Add([]byte{0x81, 0xa1, 'a', 0xff})
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -60,4 +74,26 @@ func FuzzDecode(f *testing.F) {
 		_, _ = DecodeStatus(data)
 		_, _ = DecodeMetrics(data)
 	})
+}
+
+func representativeLog(t testing.TB) []byte {
+	t.Helper()
+	data, err := msgpack.Marshal(wrapped("LogMessage", object{
+		"log_type": "error", "metadata": object{},
+		"log_msg": object{"service_name": "DeviceServer", "text": "Signal callback failed", "record": object{
+			"elapsed":   object{"repr": "00:00:20", "seconds": 20.0},
+			"exception": object{"type": "RuntimeError", "value": "Temperature read timed out"},
+			"extra":     object{"device": "Temperature", "sample": 42.0},
+			"file":      object{"name": "instrument.py", "path": "/opt/bec/instrument.py"},
+			"function":  "update", "level": object{"icon": "", "name": "ERROR", "no": 40},
+			"line": 42, "message": "Signal callback failed", "module": "instrument", "name": "instrument",
+			"process": object{"name": "MainProcess", "id": 123},
+			"thread":  object{"name": "Worker", "id": 456},
+			"time":    object{"repr": "", "timestamp": 1700000000.125},
+		}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
