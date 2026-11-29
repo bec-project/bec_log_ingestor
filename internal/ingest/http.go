@@ -26,6 +26,17 @@ const (
 	rejected
 )
 
+func checkRedirect(next *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("too many downstream redirects")
+	}
+	previous := via[len(via)-1]
+	if next.URL.Scheme != previous.URL.Scheme || !strings.EqualFold(next.URL.Host, previous.URL.Host) {
+		next.Header.Del("Authorization")
+	}
+	return nil
+}
+
 func (d destination) post(ctx context.Context, client *http.Client, payload []byte) (outcome, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(payload))
 	if err != nil {

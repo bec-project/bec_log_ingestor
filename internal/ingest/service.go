@@ -36,7 +36,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	options.ContextTimeoutEnabled = true
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: checkRedirect}
 	defer func() { cancel(); workers.Wait(); client.CloseIdleConnections() }()
 	result := make(chan error, 2)
 	launch := func(run func() error) {

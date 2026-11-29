@@ -10,9 +10,10 @@ import (
 )
 
 type systemSampler struct {
-	last        time.Time
-	total, idle uint64
-	usage       float64
+	last  time.Time
+	total uint64
+	work  [4]uint64
+	usage float64
 }
 
 func newSystemSampler() *systemSampler { return &systemSampler{} }
@@ -38,23 +39,27 @@ func (s *systemSampler) cpuUsage() (float64, error) {
 	if len(fields) < 9 || fields[0] != "cpu" {
 		return 0, fmt.Errorf("invalid CPU counters")
 	}
-	var times [8]uint64
-	var total uint64
-	for i := range times {
-		times[i], err = strconv.ParseUint(fields[i+1], 10, 64)
+	var counters [10]uint64
+	for i, field := range fields[1:min(len(fields), len(counters)+1)] {
+		counters[i], err = strconv.ParseUint(field, 10, 64)
 		if err != nil {
 			return 0, err
 		}
-		total += times[i]
 	}
-	idle := times[3] + times[4]
-	previousTotal, previousIdle := min(total, s.total), min(idle, s.idle)
-	deltaTotal, deltaIdle := total-previousTotal, idle-previousIdle
-	s.usage = 0
-	if deltaTotal > 0 {
-		s.usage = float64(float32(deltaTotal-min(deltaTotal, deltaIdle)) / float32(deltaTotal) * 100)
+	// Linux already includes guest in user and guest_nice in nice.
+	user := counters[0] - min(counters[0], counters[8])
+	nice := counters[1] - min(counters[1], counters[9])
+	system := counters[2] + counters[5] + counters[6]
+	guest := counters[8] + counters[9]
+	work := [4]uint64{nice, user, system, counters[7] + guest}
+	total := user + nice + system + guest + counters[3] + counters[4] + counters[7]
+	elapsed := float32(max(1, total-min(total, s.total)))
+	var busy float32
+	for i, current := range work {
+		busy += float32(current-min(current, s.work[i])) / elapsed
 	}
-	s.total, s.idle, s.last = total, idle, now
+	s.usage = float64(min(100, busy*100))
+	s.total, s.work, s.last = total, work, now
 	return s.usage, nil
 }
 
