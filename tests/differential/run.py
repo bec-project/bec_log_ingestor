@@ -565,6 +565,43 @@ def startup(binary, redis_binary):
     return statuses
 
 
+def startup_logs(binary, redis_binary):
+    with isolated(redis_binary) as env:
+        env.start_ingestor(binary, env.config(metrics=False))
+        time.sleep(0.45)
+        assert env.ingestor.poll() is None, "logging exited while Redis was unavailable"
+        env.start_redis()
+        env.entries(log("Redis appeared after startup"))
+        until(lambda: env.rows("/loki") and env.acked(), "late Redis log stream")
+        return log_rows(env)
+
+
+def watchdog(binary, redis_binary):
+    with isolated(redis_binary) as env:
+        env.start_redis()
+        key = "user/services/status/DeviceServer"
+        good = status("DeviceServer", "RUNNING")
+        bad = msgpack.unpackb(good)
+        del bad["__bec_codec__"]["data"]["info"]["__bec_codec__"]["data"]["versions"]
+        env.client.set(key, msgpack.packb(bad))
+        env.client.set("metric:override", dynamic({"-override": 33}))
+        launched = now_ms()
+        env.start_ingestor(binary, env.config(logging=False, extra="""
+[metrics.dynamic]
+cpu_usage_pc = { read_type = { Poll = { Secondly = 30 } }, key = "metric:override" }
+"""))
+        until(lambda: len(env.named("service_statuses")) >= 30 and env.named("cpu_usage_pc-override"),
+              "initial collectors")
+        time.sleep(0.15)
+        assert not env.named("deployment") and not env.named("cpu_usage_pc")
+        env.client.set(key, good)
+        until(lambda: env.named("deployment"), "watchdog restart")
+        _, received = env.named("deployment")[0]
+        assert 650 <= received - launched <= 4000, (received, launched)
+        return [sample for sample in metric_rows(env) if sample[0]["__name__"]
+                in {"deployment", "cpu_usage_pc-override"}]
+
+
 def recovery(binary, redis_binary):
     def policy(request, _ordinal):
         return 204, "", 0.075 if request.path == "/loki" else 0
@@ -708,7 +745,7 @@ def timeout(binary, redis_binary):
         return rows
 
 
-DEFAULT_SCENARIOS = (semantic, positional, invalid_codec, pending, failure, response_body, retry, startup, recovery,
+DEFAULT_SCENARIOS = (semantic, positional, invalid_codec, pending, failure, response_body, retry, startup, startup_logs, watchdog, recovery,
                      shutdown, mimir_retry, backpressure)
 SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls)}
 
