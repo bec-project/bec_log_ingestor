@@ -235,6 +235,7 @@ def main():
     parser.add_argument("--duration", default=5, type=float)
     parser.add_argument("--drain-timeout", default=20, type=float)
     parser.add_argument("--repeat", default=1, type=int)
+    parser.add_argument("--normal-rate", type=int, default=500, help="offered logs/second for normal")
     parser.add_argument("--redis-server", default="redis-server")
     parser.add_argument("--scenario", choices=[*SCENARIOS, "recovery"], action="append")
     parser.add_argument("--output", type=pathlib.Path)
@@ -243,6 +244,9 @@ def main():
         parser.error("Linux procfs is required")
     if args.duration <= 0 or args.drain_timeout <= 0 or args.repeat <= 0:
         parser.error("duration, drain timeout and repetitions must be positive")
+    if args.normal_rate <= 0:
+        parser.error("--normal-rate must be positive")
+    SCENARIOS["normal"] = (args.normal_rate, 0)
     executables = {"rust": args.rust.resolve(), "go": args.candidate.resolve()}
     redis_binary = shutil.which(args.redis_server)
     if redis_binary is None:

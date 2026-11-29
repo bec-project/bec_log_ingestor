@@ -30,6 +30,23 @@ rpm -V bec_log_ingestor
 printf '%s  %s\n' "$1" /usr/local/bin/bec_log_ingestor | sha256sum --check
 id bec_log_ingestor
 runuser -u bec_log_ingestor -- /usr/local/bin/bec_log_ingestor --version
+# Exercise the systemd service's CLI form with both upstream tasks disabled.
+cat >/tmp/bec-smoke.toml <<'TOML'
+enable_logging = false
+enable_metrics = false
+[redis.url]
+url = "redis://127.0.0.1"
+port = 6379
+[loki]
+url = "http://127.0.0.1:1"
+auth = { username = "", password = "" }
+[metrics]
+url = "http://127.0.0.1:1"
+auth = { username = "", password = "" }
+TOML
+code=0
+runuser -u bec_log_ingestor -- /usr/local/bin/bec_log_ingestor -c /tmp/bec-smoke.toml || code=$?
+test "$code" -eq 69
 test -f /lib/systemd/system/bec_log_ingestor.service
 test -f /lib/systemd/system/bec_log_ingestor-config.service
 test -f /lib/systemd/system/bec_log_ingestor-config.path

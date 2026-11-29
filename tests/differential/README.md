@@ -24,6 +24,7 @@ loopback for each process and removes temporary state after each case.
   malformed batch substitution, nested BEC envelopes, integer boundaries,
   non-finite metric values, timestamps, two polling rates, Pub/Sub, system
   measurements, service labels, authentication, and remote-write headers.
+- `positional` checks compact serde structs and JSON rendering of floating values.
 - `invalid_codec` checks non-JSON exception content and invalid metric metadata.
 - `pending` checks fallback to `info/log`, replay of the configured consumer's
   pending entries, and acknowledgement of a trimmed stream entry.
@@ -35,6 +36,8 @@ loopback for each process and removes temporary state after each case.
   success, and recovery after a non-retryable Mimir response.
 - `startup` checks missing and malformed configuration, disabled services,
   and unavailable Redis with metrics alone.
+- `startup_logs` checks logging startup when Redis appears after the process.
+- `watchdog` checks collector restart and a dynamic definition overriding a built-in.
 - `recovery` checks authenticated Redis restart, log ordering under high
   load and slow downstream response, and polling and Pub/Sub reconnection.
 - `shutdown` checks exit and the Redis pending count during a delayed push.
@@ -80,6 +83,7 @@ Loki response while offering 2,500 logs per second. The recovery case
 restarts Redis and measures the interval from readiness to the first
 forwarded log and restored Pub/Sub subscription. Select one or more
 scenarios with `--scenario`. Use `--scenario normal --duration 300` for a
-five-minute sample; compare median RSS by time quartile for memory trends.
+five-minute sample and compare median RSS by time quartile for memory trends.
+Use `--normal-rate` with `--scenario normal` to sweep throughput at different offered rates.
 Use results from load tests on a representative host to determine a
 production capacity limit.
