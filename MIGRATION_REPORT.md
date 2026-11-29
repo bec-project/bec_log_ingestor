@@ -12,7 +12,7 @@ Review caught incorrect package staging, credential restoration on a second cros
 
 ## Differences and existing behavior
 
-- After the migration, both implementations gained a startup and reconnect `GET` for Pub/Sub dynamic metrics. The pinned Rust reference predates this change. The `pubsub_snapshot` regression checks the stored value, original timestamp, labels, and live updates. A publish between `GET` and `SUBSCRIBE` can still be missed.
+- After the migration, both implementations gained a startup and reconnect `GET` for Pub/Sub dynamic metrics. The pinned Rust reference predates this change. The `pubsub_snapshot` regression checks the stored value, original timestamp, labels, and live updates. Go now confirms the subscription and reconciles with a second GET, filtering buffered samples against that snapshot. Go also retries Redis metrics startup, binds ACK retries to the original stream, and limits repeated timestamp rejections to three responses. These are intentional fixes beyond the Rust reference.
 
 - Go handles SIGINT and SIGTERM through context cancellation and returns zero after shutting down. Unacknowledged logs stay in the pending list for replay, and queued Pub/Sub samples are volatile. Rust uses the process-default signal action.
 - The metrics queue holds 4,096 series. A full queue backpressures Redis reads. Under protracted overload, Redis Pub/Sub output limits can disconnect a subscriber, and Pub/Sub has no replay. The Rust queue is unbounded. The tested burst of 8,192 events arrived in order.

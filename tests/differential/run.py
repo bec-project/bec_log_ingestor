@@ -541,7 +541,7 @@ seq = { read_type = { Poll = { Millis = 120 } }, key = "metric:sequence" }
 
 def startup(binary, redis_binary):
     statuses = []
-    for config in (None, "invalid TOML", "both disabled", "Redis unavailable"):
+    for config in (None, "invalid TOML", "both disabled"):
         with isolated(redis_binary) as env:
             if config is None:
                 result = subprocess.run([str(binary), "-c", str(env.directory / "missing.toml")],
@@ -552,7 +552,6 @@ def startup(binary, redis_binary):
                 config_text = {
                     "invalid TOML": "[",
                     "both disabled": env.config(logging=False, metrics=False),
-                    "Redis unavailable": env.config(logging=False),
                 }[config]
                 env.start_ingestor(binary, config_text)
                 code = env.ingestor.wait(timeout=5)
@@ -743,6 +742,45 @@ malformed = { read_type = "PubSub", key = "metric:malformed" }
         return sorted(rows, key=canonical)
 
 
+def go_reliability(binary, redis_binary):
+    with isolated(redis_binary) as env:
+        env.start_ingestor(binary, env.config(logging=False))
+        until(lambda: "Metrics Redis startup failed" in env.log(), "metrics-only initial Redis failure")
+        env.start_redis()
+        until(lambda: env.named("cpu_usage_pc"), "metrics-only startup recovery")
+    with isolated(redis_binary) as env:
+        env.start_ingestor(binary, env.config())
+        until(lambda: "Metrics Redis startup failed" in env.log(), "initial Redis failure")
+        env.start_redis()
+        env.entries(log("recovered logging"))
+        until(lambda: env.rows("/loki") and env.named("cpu_usage_pc"), "both services recovered")
+
+    def delayed(request, _ordinal):
+        return 204, "", 1.5 if request.path == "/loki" else 0
+
+    with isolated(redis_binary, delayed) as env:
+        env.start_redis()
+        env.client.xadd("info/log", {"data": log("original stream")}, id="1-0")
+        env.start_ingestor(binary, env.config(metrics=False))
+        until(lambda: env.rows("/loki"), "original stream delivered")
+        env.client.xadd("user/log", {"data": log("other stream")}, id="1-0")
+        env.client.xgroup_create("user/log", "oracle", "0")
+        env.client.xreadgroup("oracle", "reader", {"user/log": ">"})
+        env.client.set("info/log", "temporarily wrong type")
+        time.sleep(2)
+        assert env.client.xpending("user/log", "oracle")["pending"] == 1
+        assert len(env.rows("/loki")) == 1
+        # Restore the original stream so its ACK retry can complete.
+        env.client.delete("info/log")
+        env.client.xadd("info/log", {"data": log("original stream")}, id="1-0")
+        env.client.xgroup_create("info/log", "oracle", "0")
+        env.client.xreadgroup("oracle", "reader", {"info/log": ">"})
+        until(lambda: env.client.xpending("info/log", "oracle")["pending"] == 0,
+              "original stream ACK")
+        assert env.client.xpending("user/log", "oracle")["pending"] == 1
+    return "passed"
+
+
 def tls(binary, redis_binary):
     with isolated(redis_binary, tls=True) as env:
         env.start_redis()
@@ -778,7 +816,7 @@ def timeout(binary, redis_binary):
 
 DEFAULT_SCENARIOS = (semantic, positional, invalid_codec, pending, failure, response_body, retry, startup, startup_logs, watchdog, recovery,
                      shutdown, mimir_retry, backpressure)
-SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls, pubsub_snapshot)}
+SCENARIOS = {fn.__name__: fn for fn in (*DEFAULT_SCENARIOS, timeout, tls, pubsub_snapshot, go_reliability)}
 
 
 def canonical(value):

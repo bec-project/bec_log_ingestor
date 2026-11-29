@@ -54,7 +54,7 @@ jobs:
           python -B tests/differential/run.py \
             --rust /tmp/bec-rust-reference/target/release/bec_log_ingestor --candidate /tmp/bec_log_ingestor \
             --scenario tls --scenario timeout
-          python -B tests/differential/run.py --candidate /tmp/bec_log_ingestor --scenario pubsub_snapshot
+          python -B tests/differential/run.py --candidate /tmp/bec_log_ingestor --scenario pubsub_snapshot --scenario go_reliability
 
   package:
     runs-on: ubuntu-latest

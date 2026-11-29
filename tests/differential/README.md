@@ -35,7 +35,7 @@ loopback for each process and removes temporary state after each case.
 - `retry` checks Loki retry payload and timing, acknowledgement after delayed
   success, and recovery after a non-retryable Mimir response.
 - `startup` checks missing and malformed configuration, disabled services,
-  and unavailable Redis with metrics alone.
+  with both services disabled. Metrics-only Redis startup recovery is checked by the Go-specific reliability case.
 - `startup_logs` checks logging startup when Redis appears after the process.
 - `watchdog` checks collector restart and a dynamic definition overriding a built-in.
 - `recovery` checks authenticated Redis restart, log ordering under high
@@ -87,3 +87,8 @@ five-minute sample and compare median RSS by time quartile for memory trends.
 Use `--normal-rate` with `--scenario normal` to sweep throughput at different offered rates.
 Use results from load tests on a representative host to determine a
 production capacity limit.
+
+
+The Go-specific `go_reliability` scenario checks metrics startup recovery and
+stream ownership during ACK retry. Run it with `--candidate` alone. Its startup
+retry expectation intentionally differs from the pinned Rust reference.

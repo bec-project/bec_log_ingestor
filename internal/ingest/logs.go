@@ -41,14 +41,19 @@ func runLogs(ctx context.Context, cfg config.Config, options *redis.Options, htt
 	if err != nil {
 		return err
 	}
-	ack := func(ids []string) error {
-		for len(ids) > 0 {
-			if err := client.XAck(ctx, key, cfg.Redis.Group, ids...).Err(); err == nil {
+	ack := func(source string, ids []string) error {
+		for attempt := 0; len(ids) > 0; attempt++ {
+			if attempt >= 8 {
+				return fmt.Errorf("ACK retries exhausted for stream %q", source)
+			}
+			if err := client.XAck(ctx, source, cfg.Redis.Group, ids...).Err(); err == nil {
 				return nil
 			}
-			key, err = connect()
-			if err != nil {
-				return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !wait(ctx, 300*time.Millisecond) {
+				return ctx.Err()
 			}
 		}
 		return nil
@@ -66,12 +71,17 @@ func runLogs(ctx context.Context, cfg config.Config, options *redis.Options, htt
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			previous := key
 			key, err = connect()
 			if err != nil {
 				return err
 			}
+			if key != previous {
+				cursor = "0"
+			}
 			continue
 		}
+		source := key
 		var ids, skipped []string
 		var records []beccodec.Log
 		malformed := false
@@ -105,7 +115,7 @@ func runLogs(ctx context.Context, cfg config.Config, options *redis.Options, htt
 		} else if len(ids) > 0 {
 			cursor = ids[len(ids)-1]
 		}
-		if err := ack(skipped); err != nil {
+		if err := ack(source, skipped); err != nil {
 			return err
 		}
 		if len(ids) == 0 {
@@ -126,7 +136,7 @@ func runLogs(ctx context.Context, cfg config.Config, options *redis.Options, htt
 		if err != nil {
 			return err
 		}
-		if err := ack(ids); err != nil {
+		if err := ack(source, ids); err != nil {
 			return err
 		}
 		if permanent {
@@ -164,6 +174,7 @@ func publishLogs(ctx context.Context, cfg config.Config, target destination, cli
 		return false, err
 	}
 	attempts := 0
+	rescues := 0
 	for {
 		result, err := target.post(ctx, client, body)
 		switch result {
@@ -173,6 +184,10 @@ func publishLogs(ctx context.Context, cfg config.Config, target destination, cli
 			warn("Loki permanently rejected %d logs: %v", len(records), err)
 			return true, nil
 		case retimestamp:
+			rescues++
+			if rescues >= 3 {
+				return false, fmt.Errorf("downstream Loki repeatedly rejected refreshed timestamps")
+			}
 			now := float64(time.Now().UnixMilli()) / 1000
 			for i := range records {
 				records[i].Timestamp = now

@@ -21,6 +21,7 @@ func publishMetrics(ctx context.Context, cfg config.Config, client *http.Client,
 	batch := make([]series, 0, metricBatchSize)
 	var body []byte
 	attempts := 0
+	rescues := 0
 	for ticks.tick(ctx) {
 		if len(batch) == 0 {
 			select {
@@ -49,7 +50,12 @@ func publishMetrics(ctx context.Context, cfg config.Config, client *http.Client,
 			clear(batch)
 			batch = batch[:0]
 			attempts = 0
+			rescues = 0
 		case retimestamp:
+			rescues++
+			if rescues >= 3 {
+				return fmt.Errorf("downstream Mimir repeatedly rejected refreshed timestamps")
+			}
 			now := time.Now().UnixMilli()
 			for i := range batch {
 				batch[i].timestamp = now

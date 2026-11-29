@@ -115,3 +115,35 @@ func TestRedirectDoesNotRestoreAuthorization(t *testing.T) {
 		t.Fatal("authorization was restored after the origin changed")
 	}
 }
+
+func TestTimestampRescueIsBounded(t *testing.T) {
+	user, password, url := "", "", "http://localhost"
+	cfg := config.Config{}
+	cfg.Loki.URL = &url
+	cfg.Loki.Auth = config.Auth{Username: &user, Password: &password}
+	cfg.Loki.Push = config.Interval{"Millis": 1}
+	cfg.Metrics.URL = &url
+	cfg.Metrics.Auth = cfg.Loki.Auth
+	cfg.Metrics.Publish = config.Interval{"Millis": 1}
+	for _, metrics := range []bool{false, true} {
+		requests := 0
+		client := &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			requests++
+			return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader("timestamp too old"))}, nil
+		})}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		var err error
+		if metrics {
+			queue := make(chan series, 1)
+			queue <- series{labels: map[string]string{"__name__": "test"}}
+			err = publishMetrics(ctx, cfg, client, queue)
+		} else {
+			ticks := newClock(cfg.Loki.Push)
+			_, err = publishLogs(ctx, cfg, destination{url: url, auth: cfg.Loki.Auth}, client, &ticks, nil)
+		}
+		cancel()
+		if err == nil || requests != 3 {
+			t.Fatalf("metrics=%v requests=%d error=%v", metrics, requests, err)
+		}
+	}
+}

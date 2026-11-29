@@ -19,7 +19,13 @@ Rust v1.14.6 at `9287bf8c58dc4393e672c87f32eee8b2cd17e2b6` is the executable ora
 | CPU percent, used and available memory, deployment versions and 30 one-hot service statuses | `system_linux.go`, `metrics.go` | `semantic` verifies metric names, labels and host-value ranges. Linux CPU accounting was also compared against sysinfo source. |
 | Status variant indices `0` through `3` decode as RUNNING, BUSY, IDLE, ERROR, so Python RUNNING `2` yields IDLE | `beccodec.DecodeStatus` | `TestStatusUsesVariantIndex`, `semantic` |
 | Watchdog restarts terminal metric collectors and dynamic names can replace built-ins | `runMetrics` | `watchdog` compares collector recovery and dynamic override. |
-| Metrics requires Redis at startup and runs independently of logs | `Run`, `runMetrics` | `startup`, `startup_logs`, `recovery`, `shutdown` |
+| Metrics retries Redis at startup and runs independently of logs | `Run`, `runMetrics` | `startup`, `startup_logs`, `recovery`, `shutdown` |
 | Existing service user, paths, config watch, credentials and package signing | `install/`, release workflow | Rocky 9.9 signed RPM installation verifies binary hash, file modes and service user. Static units passed on Red Hat UBI 9.9 and Debian. Live watch, restart and credential delivery are pending. |
 
 System-measured values are checked for valid ranges and units. Wall-clock timestamps are range-checked before normalization. Dynamic producer timestamps and semantic payload fields are compared directly.
+
+
+The later Go reliability fixes intentionally extend the Rust behavior. See the
+Go-specific `go_reliability` scenario and the service integration tests for startup
+retry, source-stream ACK ownership, and subscription reconciliation. Repeated
+timestamp rejection now terminates the publisher after three such responses.

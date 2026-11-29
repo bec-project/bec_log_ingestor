@@ -15,3 +15,10 @@ The Go candidate is implemented alongside the Rust reference. The work is commit
 | M10 Independent review | Reviewed with open deployment gate | Review findings fixed for RPM payload provenance, cross-origin redirect credentials, HTTP acknowledgement timing, and malformed decoder allocations. |
 
 See [FEATURE_PARITY.md](FEATURE_PARITY.md) for verification scope and [MIGRATION_REPORT.md](MIGRATION_REPORT.md) for rollout constraints.
+
+Focused service review follow-up fixed four findings in Go. ACK retries retain
+the original stream, metrics startup retries Redis, timestamp rescue is bounded,
+and Pub/Sub confirms subscription then reconciles its snapshot. A second pass
+also reset the cursor when reconnecting to a different log stream. Regression
+checks cover startup recovery in both service modes, wrong-stream ACK prevention,
+a deterministic subscription handoff, and repeated timestamp rejection.

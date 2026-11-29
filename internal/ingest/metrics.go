@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -30,9 +31,15 @@ func runMetrics(ctx context.Context, cfg config.Config, options *redis.Options, 
 	var workers sync.WaitGroup
 	stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
 	defer func() { cancel(); workers.Wait(); stopClient() }()
-	if err := client.Ping(ctx).Err(); err != nil {
-		warn("Metrics Redis startup failed: %v", err)
-		return nil
+	for {
+		if err := client.Ping(ctx).Err(); err == nil {
+			break
+		} else {
+			warn("Metrics Redis startup failed, retrying: %v", err)
+		}
+		if !wait(ctx, time.Second) {
+			return ctx.Err()
+		}
 	}
 	queue := make(chan series, metricQueueSize)
 	start := func(run func()) {
@@ -156,13 +163,38 @@ func multiplex(points []series, base map[string]string, ts int64, name, current 
 
 func subscribeMetric(ctx context.Context, client *redis.Client, key string, labels map[string]string, name string, queue chan<- series) {
 	for ctx.Err() == nil {
-		snapshot, err := client.Get(ctx, key).Bytes()
+		_, err := client.Get(ctx, key).Bytes()
 		if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() == nil {
 			warn("Could not read stored Pub/Sub metric %q: %v", name, err)
 		}
 		sub := client.Subscribe(ctx, key)
 		stop := context.AfterFunc(ctx, func() { _ = sub.Close() })
-		if len(snapshot) > 0 && !enqueue(ctx, queue, dynamicSeries(snapshot, labels, name)) {
+		if _, err := sub.Receive(ctx); err != nil {
+			stop()
+			_ = sub.Close()
+			if !wait(ctx, 5*time.Second) {
+				return
+			}
+			continue
+		}
+		// Reconcile after Redis confirms the subscription. Updates queued during
+		// the GET are filtered against this snapshot to avoid replaying older state.
+		snapshot, err := client.Get(ctx, key).Bytes()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			stop()
+			_ = sub.Close()
+			if !wait(ctx, 5*time.Second) {
+				return
+			}
+			continue
+		}
+		points := dynamicSeriesIfPresent(snapshot, labels, name)
+		floor := make(map[string]series, len(points))
+		for _, point := range points {
+			identity, _ := json.Marshal(point.labels)
+			floor[string(identity)] = point
+		}
+		if !enqueue(ctx, queue, points) {
 			stop()
 			_ = sub.Close()
 			return
@@ -172,7 +204,20 @@ func subscribeMetric(ctx context.Context, client *redis.Client, key string, labe
 			if err != nil {
 				break
 			}
-			if !enqueue(ctx, queue, dynamicSeries([]byte(msg.Payload), labels, name)) {
+			points := dynamicSeries([]byte(msg.Payload), labels, name)
+			filtered := points[:0]
+			for _, point := range points {
+				identity, _ := json.Marshal(point.labels)
+				if previous, ok := floor[string(identity)]; ok {
+					if point.timestamp < previous.timestamp ||
+						(point.timestamp == previous.timestamp && point.value == previous.value) {
+						continue
+					}
+					delete(floor, string(identity))
+				}
+				filtered = append(filtered, point)
+			}
+			if !enqueue(ctx, queue, filtered) {
 				break
 			}
 		}
@@ -245,4 +290,11 @@ func systemSample(base map[string]string, read func() (float64, error)) sampleFu
 		}
 		return []series{{base, time.Now().UnixMilli(), result}}, true
 	}
+}
+
+func dynamicSeriesIfPresent(data []byte, labels map[string]string, name string) []series {
+	if len(data) == 0 {
+		return nil
+	}
+	return dynamicSeries(data, labels, name)
 }
