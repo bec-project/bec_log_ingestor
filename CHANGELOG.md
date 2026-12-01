@@ -1,3 +1,10 @@
+## [1.14.7](https://github.com/bec-project/bec_log_ingestor/compare/v1.14.6...v1.14.7) (2026-12-01)
+
+
+### Bug Fixes
+
+* **metrics:** fetch stored pubsub state on startup and reconnect ([5d6f4b2](https://github.com/bec-project/bec_log_ingestor/commit/5d6f4b223001420e1b05fadca70038f4acda0452))
+
 ## [1.14.6](https://github.com/bec-project/bec_log_ingestor/compare/v1.14.5...v1.14.6) (2026-09-01)
 
 
