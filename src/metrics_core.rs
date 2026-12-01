@@ -577,6 +577,32 @@ pub(crate) async fn dynamic_metric_future(
                         continue;
                     }
                 };
+                // Use a fresh read connection on each subscription attempt: the original
+                // metrics connection may have closed during a Redis outage.
+                // Missing state, connection/GET errors, and invalid payloads are optional.
+                if let Ok(mut snapshot_connection) = client.get_multiplexed_async_connection().await
+                    && let Ok(Some(payload)) = snapshot_connection
+                        .get::<_, Option<Vec<u8>>>(&config.key)
+                        .await
+                    && let Ok((output, extra_labels)) = process_dynamic_message(&config, &payload)
+                {
+                    let mut initial_labels = labels.clone();
+                    if let Some(extra_labels) = extra_labels {
+                        initial_labels.extend(extra_labels);
+                    }
+                    // A fetched snapshot describes current state, even when its stored
+                    // message was published long ago. Live messages retain their timestamps.
+                    let snapshot_timestamp = chrono::Utc::now().timestamp_millis();
+                    for mut ts in output.to_timeseries(initial_labels, &name) {
+                        for sample in &mut ts.samples {
+                            sample.timestamp = snapshot_timestamp;
+                        }
+                        if tx.send(ts).is_err() {
+                            return;
+                        }
+                    }
+                }
+
                 if let Err(error) = pubsub.subscribe(&config.key).await {
                     println!(
                         "WARNING: Could not subscribe pubsub metric {name} to {}: {error}",

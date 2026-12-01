@@ -11,8 +11,8 @@ use crate::{
     config::IngestorConfig,
     metrics::{metric_definitions, metrics_loop},
     metrics_core::{
-        MetricDefinition, PinMetricResultFut, SimpleMetricFunc, numerical_sample_now,
-        static_metric_def, sync_metric,
+        MetricDefinition, PinMetricResultFut, SimpleMetricFunc, dynamic_metric_future,
+        numerical_sample_now, static_metric_def, sync_metric,
     },
 };
 
@@ -159,4 +159,203 @@ dynamic_metric = { read_type = \"PubSub\", key = \"info/dynamic_metrics/test\" }
     mock2.assert(); // check no more came after finishing
 
     test.unwrap();
+}
+
+async fn check_pubsub_initial_state(stored: Option<&[u8]>, wrong_type: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (_container, host, port) = create_redis().await;
+        let config = config(
+            host,
+            port,
+            "http://localhost".into(),
+            r#"
+[metrics.dynamic]
+initial_state = { read_type = "PubSub", key = "info/dynamic_metrics/initial_state" }
+"#,
+        );
+        let client = redis::Client::open(config.redis.url.full_url()).unwrap();
+        let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+        let key = &config.metrics.dynamic["initial_state"].key;
+        if wrong_type {
+            let _: usize = redis::AsyncCommands::lpush(&mut redis, key, "wrong type")
+                .await
+                .unwrap();
+        } else if let Some(payload) = stored {
+            let _: () = redis::AsyncCommands::set(&mut redis, key, payload)
+                .await
+                .unwrap();
+        }
+        let read_started = chrono::Utc::now().timestamp_millis();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn(dynamic_metric_future(
+            HashMap::new(),
+            config.metrics.dynamic["initial_state"].clone(),
+            config.redis.url.full_url(),
+            redis.clone(),
+            config.redis.clone(),
+            tx,
+            "initial_state".into(),
+        ));
+        if stored == Some(ENCODED_METRIC.as_slice()) {
+            let initial = rx.recv().await.unwrap();
+            assert_eq!(initial.samples.len(), 1);
+            assert_eq!(initial.samples[0].value, 5.5);
+            assert!(
+                (read_started..=chrono::Utc::now().timestamp_millis())
+                    .contains(&initial.samples[0].timestamp)
+            );
+        }
+        // Wait for subscription acknowledgement instead of relying on a fixed sleep.
+        loop {
+            let counts: Vec<(String, usize)> = redis::cmd("PUBSUB")
+                .arg("NUMSUB")
+                .arg(key)
+                .query_async(&mut redis)
+                .await
+                .unwrap();
+            if counts[0].1 == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rx.try_recv().is_err());
+        let _: usize = redis::AsyncCommands::publish(&mut redis, key, ENCODED_METRIC.as_slice())
+            .await
+            .unwrap();
+        let live = rx.recv().await.unwrap();
+        assert_eq!(live.samples.len(), 1);
+        assert_eq!(live.samples[0].value, 5.5);
+        let published: crate::models::dynamic_metric_message::DynamicMetricMessagePack =
+            rmp_serde::from_slice(ENCODED_METRIC).unwrap();
+        let published_timestamp = (published.bec_codec.data.timestamp.unwrap() * 1000.0) as i64;
+        assert_eq!(live.samples[0].timestamp, published_timestamp);
+        handle.abort();
+        let _ = handle.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_pubsub_get_emits_stored_state_then_live_updates() {
+    check_pubsub_initial_state(Some(ENCODED_METRIC), false).await;
+}
+
+#[tokio::test]
+async fn test_pubsub_get_missing_value_still_subscribes() {
+    check_pubsub_initial_state(None, false).await;
+}
+
+#[tokio::test]
+async fn test_pubsub_get_error_still_subscribes() {
+    check_pubsub_initial_state(None, true).await;
+}
+
+#[tokio::test]
+async fn test_pubsub_get_empty_value_still_subscribes() {
+    check_pubsub_initial_state(Some(b""), false).await;
+}
+
+#[tokio::test]
+async fn test_pubsub_get_invalid_value_still_subscribes() {
+    check_pubsub_initial_state(Some(b"invalid"), false).await;
+}
+
+#[tokio::test]
+async fn test_pubsub_get_refetches_stored_state_after_disconnect() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (_container, host, port) = create_redis().await;
+        let config = config(
+            host,
+            port,
+            "http://localhost".into(),
+            r#"
+[metrics.dynamic]
+initial_state = { read_type = "PubSub", key = "info/dynamic_metrics/reconnect" }
+"#,
+        );
+        let client = redis::Client::open(config.redis.url.full_url()).unwrap();
+        let mut original = client.get_multiplexed_async_connection().await.unwrap();
+        let original_id: i64 = redis::cmd("CLIENT")
+            .arg("ID")
+            .query_async(&mut original)
+            .await
+            .unwrap();
+        let mut control = client.get_multiplexed_async_connection().await.unwrap();
+        let key = &config.metrics.dynamic["initial_state"].key;
+        let _: () = redis::AsyncCommands::set(&mut control, key, ENCODED_METRIC.as_slice())
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn(dynamic_metric_future(
+            HashMap::new(),
+            config.metrics.dynamic["initial_state"].clone(),
+            config.redis.url.full_url(),
+            original,
+            config.redis.clone(),
+            tx,
+            "initial_state".into(),
+        ));
+        assert_eq!(rx.recv().await.unwrap().samples[0].value, 5.5);
+        loop {
+            let counts: Vec<(String, usize)> = redis::cmd("PUBSUB")
+                .arg("NUMSUB")
+                .arg(key)
+                .query_async(&mut control)
+                .await
+                .unwrap();
+            if counts[0].1 == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let reconnect_started = chrono::Utc::now().timestamp_millis();
+        // Disconnect the original read connection as well as the live subscription.
+        let _: usize = redis::cmd("CLIENT")
+            .arg("KILL")
+            .arg("ID")
+            .arg(original_id)
+            .query_async(&mut control)
+            .await
+            .unwrap();
+        let _: usize = redis::cmd("CLIENT")
+            .arg("KILL")
+            .arg("TYPE")
+            .arg("pubsub")
+            .query_async(&mut control)
+            .await
+            .unwrap();
+
+        use crate::models::dynamic_metric_message::{
+            DynamicMetricMessageMetricsValue, DynamicMetricMessagePack,
+        };
+        let mut updated: DynamicMetricMessagePack = rmp_serde::from_slice(ENCODED_METRIC).unwrap();
+        let DynamicMetricMessageMetricsValue::FloatDynamicMetricValue(value) = &mut updated
+            .bec_codec
+            .data
+            .metrics
+            .get_mut("a")
+            .unwrap()
+            .bec_codec
+            .data
+        else {
+            panic!("expected a floating-point metric");
+        };
+        value.value = 6.5;
+        let payload = rmp_serde::to_vec_named(&updated).unwrap();
+        // Change only stored state: no publication can deliver this value to the subscriber.
+        let _: () = redis::AsyncCommands::set(&mut control, key, payload)
+            .await
+            .unwrap();
+        let replay = rx.recv().await.unwrap();
+        assert_eq!(replay.samples[0].value, 6.5);
+        assert!(
+            (reconnect_started..=chrono::Utc::now().timestamp_millis())
+                .contains(&replay.samples[0].timestamp)
+        );
+        handle.abort();
+        let _ = handle.await;
+    })
+    .await
+    .unwrap();
 }
